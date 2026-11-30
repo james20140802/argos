@@ -291,6 +291,35 @@ async def test_connection_failure_is_model_unavailable():
     assert exc.value.reason is DeepAnalysisFailure.ModelUnavailable
 
 
+def _status_error(code: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://localhost:11434/api/generate")
+    response = httpx.Response(code, request=request)
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        return exc
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_missing_model_404_is_classified_as_model_missing():
+    # query_exclusive는 4xx를 HTTPStatusError로 그대로 올린다 — 모델 미설치(404)도 분석 실패로 접혀야 한다.
+    from argos.web.services.deep_analysis import failure_code
+
+    client = FakeClient(_status_error(404))
+    with pytest.raises(DeepAnalysisError) as exc:
+        await generate_deep_analysis([_doc(1)], client=client)
+    assert exc.value.reason is DeepAnalysisFailure.ModelUnavailable
+    assert failure_code(exc.value) == "ModelMissing"
+
+
+@pytest.mark.asyncio
+async def test_other_4xx_still_surfaces():
+    client = FakeClient(_status_error(400))
+    with pytest.raises(httpx.HTTPStatusError):
+        await generate_deep_analysis([_doc(1)], client=client)
+
+
 @pytest.mark.asyncio
 async def test_unexpected_exception_is_not_swallowed():
     client = FakeClient(RuntimeError("boom"))

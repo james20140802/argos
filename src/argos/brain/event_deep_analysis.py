@@ -297,6 +297,13 @@ async def generate_deep_analysis(
             )
         except OllamaInfraError as exc:
             raise _classify(exc) from exc
+        except httpx.HTTPStatusError as exc:
+            # 4xx는 OllamaInfraError로 감싸지지 않고 올라온다. 404(모델 미설치)만
+            # 분석 실패로 접고 — 상세의 "404"로 웹이 ModelMissing을 고른다 — 나머지
+            # 4xx는 요청 버그이므로 그대로 올린다.
+            if exc.response.status_code == 404:
+                raise DeepAnalysisError(DeepAnalysisFailure.ModelUnavailable, str(exc)) from exc
+            raise
         log.add(stats)
         return raw
 
