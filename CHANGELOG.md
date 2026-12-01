@@ -10,6 +10,37 @@ This history was reconstructed retroactively from annotated release tags
 (`git tag -n99`) and their commit ranges; entries before this file existed may be
 less granular than future ones.
 
+## [0.9.0] — 2026-12-01
+
+An event page can now produce a deep analysis that reads every article in the
+event, and it stays there when you come back. 14 commits since v0.8.0.
+
+### Added
+- A "심층 분석" button on the event page reads all of the event's articles and
+  shows five sections (핵심 기술·접근 / 성숙도 / 생태계와의 관계 / 위험·한계 /
+  추적할 만한가) without leaving the page; the result is saved with its time and
+  article count (ARG-143).
+- While another job is using the model the panel shows "대기 중(다른 작업이 모델
+  사용 중)" and continues by itself when that job finishes (ARG-143).
+- A failed analysis shows a one-line reason and a retry button, and keeps the
+  previous result; if the web restarts mid-analysis the event shows it was
+  interrupted (ARG-143).
+- An event that gained or lost articles since its analysis shows "새 기사 N건이
+  더 붙었어요 · 다시 분석" (ARG-143).
+- `argos analyze-event EVENT_ID` prints a deep analysis in the terminal, and new
+  `deep_analysis.*` settings choose its model and limits (ARG-143).
+
+### Changed
+- Commands that generate text with a model (`run`, `add`, `correct-events`,
+  `taxonomy assign`, and others) now take turns: one started while another is
+  running waits for it instead of loading a second model, so a scheduled job can
+  start later than its set time (ARG-143).
+- Requires a database migration: run `alembic upgrade head` after upgrading.
+
+### Fixed
+- Running the test suite no longer removes the real launchd schedules
+  (ARG-332).
+
 ## [0.8.0] — 2026-11-06
 
 From a technology or an event you can now move on to the technologies that do
