@@ -1,7 +1,7 @@
 """Shared fixtures for ``tests/init_wizard`` (ARG-191).
 
 Two regression tests here — ``test_rebuild_database_uses_new_port_from_env``
-and ``test_run_reconfigure_slack_rebuilds_db_engine_from_env_path`` — call
+and ``test_run_reconfigure_interests_rebuilds_db_engine_from_env_path`` — call
 ``wizard._rebuild_database`` / ``argos.database.rebuild()`` with a throwaway
 ``.env`` pointing at a bogus port (9999) to verify the engine-rebuild wiring.
 

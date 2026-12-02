@@ -29,7 +29,7 @@ def test_advanced_step_skips_when_user_declines(tmp_path, monkeypatch):
     assert write_calls == []
 
 
-def test_advanced_step_writes_all_three_keys_when_changed(tmp_path, monkeypatch):
+def test_advanced_step_writes_both_keys_when_changed(tmp_path, monkeypatch):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         "[triage]\npreflight_filter = true\n"
@@ -39,12 +39,7 @@ def test_advanced_step_writes_all_three_keys_when_changed(tmp_path, monkeypatch)
     monkeypatch.setattr(advanced.prompts, "ask_confirm", lambda *a, **kw: True)
     monkeypatch.setattr(advanced.prompts, "ask_select", lambda *a, **kw: "Off")
 
-    def fake_text(message, default=None):
-        if "category" in message.lower():
-            return "5"
-        return "100"
-
-    monkeypatch.setattr(advanced.prompts, "ask_text", fake_text)
+    monkeypatch.setattr(advanced.prompts, "ask_text", lambda *a, **kw: "100")
 
     write_calls = {}
     original_set = advanced.config_store.set_value
@@ -59,8 +54,8 @@ def test_advanced_step_writes_all_three_keys_when_changed(tmp_path, monkeypatch)
 
     assert "triage.preflight_filter" in write_calls
     assert write_calls["triage.preflight_filter"] == "false"  # "Off" was selected
-    assert "briefing.limit_per_category" in write_calls
-    assert write_calls["briefing.limit_per_category"] == "5"   # "5" was returned for category question
+    # ARG-322: Slack 브리핑 전용이던 카테고리별 항목 수는 더 묻지 않는다.
+    assert "briefing.limit_per_category" not in write_calls
     assert "run.daily_limit" in write_calls
     assert write_calls["run.daily_limit"] == "100"              # "100" was returned for limit question
 

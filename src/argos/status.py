@@ -1,6 +1,6 @@
 """Read-only summaries of the launchd run/brief logs for ``argos status``.
 
-Parses ``~/Library/Logs/argos/{run,brief,brief-weekly}.log`` — produced by the
+Parses ``~/Library/Logs/argos/{run,brief}.log`` — produced by the
 scheduler — into per-job summaries: last result, last success time, and a
 short processed-count detail.  No DB or network access.
 """
@@ -33,11 +33,13 @@ _CONFIG_ERROR_RE = re.compile(
 )
 _SAVED_RE = re.compile(r"신규 저장:\s*(\d+)개")
 _PROCESSED_RE = re.compile(r"일일 처리:\s*([\d]+개 / [\d]+개)")
-# Matches both the daily ("Briefing sent: ts=") and weekly ("Weekly briefing
-# sent: ts=") success lines from cli.py — the weekly prefix lowercases the 'b',
-# so a case-insensitive 'briefing sent: ts=' covers both. Without this the
-# brief-weekly.log job would render as `unknown` on every successful weekly run.
-_BRIEF_SUCCESS_RE = re.compile(r"[Bb]riefing sent: ts=|No items today")
+# `argos brief` is the morning web push (ARG-321); its one-line result starts
+# with "Push briefing: ". The older Slack lines ("Briefing sent: ts=" /
+# "No items today") stay recognised so a log that predates ARG-322 still reads.
+_BRIEF_SUCCESS_RE = re.compile(r"^Push briefing: |[Bb]riefing sent: ts=|No items today")
+# A crashed push ("Push briefing failed: …") or a dispatch no device accepted
+# ("→ 0/2 devices ok") is a failed morning briefing.
+_BRIEF_FAILURE_RE = re.compile(r"^Push briefing failed: |→ 0/[1-9]\d* devices ok")
 _ISO_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -124,7 +126,9 @@ def summarize_brief_log(path: Path, name: str = "brief") -> LogSummary:
     last_success_idx = None
     last_failure_idx = None
     for i, line in enumerate(lines):
-        if _BRIEF_SUCCESS_RE.search(line):
+        if _BRIEF_FAILURE_RE.search(line):
+            last_failure_idx = i
+        elif _BRIEF_SUCCESS_RE.search(line):
             last_success_idx = i
         # A traceback OR a config-load error (from `argos brief --config` exiting
         # early via cli._apply_config_override) both mean this run failed.
@@ -157,7 +161,6 @@ def collect_status(log_dir: Path | None = None) -> list[LogSummary]:
     return [
         summarize_run_log(base / "run.log", name="run"),
         summarize_brief_log(base / "brief.log", name="brief"),
-        summarize_brief_log(base / "brief-weekly.log", name="brief-weekly"),
     ]
 
 

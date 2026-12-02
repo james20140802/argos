@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # RSS feed defaults — 5 AI-company mainstream blogs + 2 Reddit subs (Alpha)
@@ -93,8 +93,8 @@ class Secrets(BaseSettings):
     POSTGRES_HOST: str = "localhost"
     POSTGRES_PORT: int = 5432
 
-    SLACK_BOT_TOKEN: SecretStr = SecretStr("")
-    SLACK_APP_TOKEN: SecretStr = SecretStr("")
+    # SLACK_BOT_TOKEN / SLACK_APP_TOKEN: Slack 지원 종료(ARG-322) 후에는 읽지 않는다.
+    # 기존 .env 에 남아 있어도 extra="ignore" 로 무시된다 — 지우지 않는다.
 
     def __init__(self, **kwargs: Any) -> None:
         # When the caller explicitly passes ``_env_file`` (including
@@ -106,7 +106,10 @@ class Secrets(BaseSettings):
 
 
 class SlackConfig(BaseModel):
-    channel_id: str = ""
+    """``[slack]`` 섹션. 이름은 역사적 흔적이다 — Slack 지원은 끝났고(ARG-322)
+    여기 남은 것은 모델이 글을 쓰는 언어(``summary_language``) 하나다. 예전
+    ``channel_id`` 가 config.toml 에 남아 있어도 무시된다."""
+
     summary_language: str = "Korean"
 
 
@@ -116,22 +119,10 @@ class BriefingConfig(BaseModel):
         default_factory=lambda: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
         min_length=1,
     )
-    limit_per_category: int = Field(default=10, ge=1)
-    # ARG-132: how many days back from now to include items (based on published_at).
+    # 아침 웹 푸시가 처음 보낼 때 거슬러 올라가는 날 수 (ARG-321).
     lookback_days: int = Field(default=7, ge=1)
-    # ARG-124: weekly Keep summary scheduling. weekly_time defaults to the
-    # same value as `time` so most users only set one knob. weekly_weekday
-    # uses 3-letter names (Sun..Sat) matching `weekdays` and the scheduler's
-    # _weekday_to_launchd mapping (Sun=0..Sat=6).
-    weekly_enabled: bool = True
-    weekly_time: str | None = None  # None → derived from `time` by validator
-    weekly_weekday: str = "Mon"
-
-    @model_validator(mode="after")
-    def _derive_weekly_time(self) -> BriefingConfig:
-        if self.weekly_time is None:
-            self.weekly_time = self.time
-        return self
+    # Slack 브리핑 전용이던 limit_per_category / weekly_enabled / weekly_time /
+    # weekly_weekday 는 ARG-322 로 사라졌다. 예전 config.toml 에 남아 있어도 무시된다.
 
 
 class RunConfig(BaseModel):
@@ -295,14 +286,6 @@ class WebConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
     launchd_enabled: bool = False
-
-
-class TrackingConfig(BaseModel):
-    # ARG-204: cosine similarity threshold above which a new TechItem is
-    # considered a "follow-up signal" for a Keep-ed asset. Mirrors the
-    # module-local SIGNAL_SIMILARITY_THRESHOLD default in
-    # argos.slack.services.track_check (kept there as the fallback constant).
-    signal_similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
 
 
 class TrustConfig(BaseModel):
@@ -580,7 +563,7 @@ class UserConfig(BaseModel):
     rss: RSSConfig = Field(default_factory=RSSConfig)
     spa: SPAConfig = Field(default_factory=SPAConfig)
     web: WebConfig = Field(default_factory=WebConfig)
-    tracking: TrackingConfig = Field(default_factory=TrackingConfig)
+    # tracking.signal_similarity_threshold 는 Slack 유사 신호 알림 전용이었다(ARG-322).
     trust: TrustConfig = Field(default_factory=TrustConfig)
     feed_ranking: FeedRankingConfig = Field(default_factory=FeedRankingConfig)
     event_detection: EventDetectionConfig = Field(default_factory=EventDetectionConfig)

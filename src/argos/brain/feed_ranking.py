@@ -180,9 +180,8 @@ async def recompute_feed_scores(session: AsyncSession) -> int:
     # back to UserAsset.created_at — a fresh item Kept directly into Keep state
     # logs no transition row, so its creation time IS the Keep time — and
     # finally to the crawl time. Deliberately NOT UserAsset.last_monitored_at:
-    # post_signal_update (slack/services/track_check.py) bumps that column to
-    # now() on every automated signal-match Slack alert with *no user action*,
-    # which would falsely refresh the recency of a long-abandoned Keep and
+    # the retired Slack signal alerts (ARG-322) bumped that column to now()
+    # with *no user action*, so rows from before then would falsely refresh the recency of a long-abandoned Keep and
     # defeat profile_recency_confidence's absolute fade (ARG-201).
     keep_kept_at = (
         select(func.max(TrackHistory.changed_at))

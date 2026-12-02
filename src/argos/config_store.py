@@ -5,7 +5,7 @@ This module owns dotted-path navigation against the pydantic
 use ``tomli-w`` with an atomic ``write→os.replace`` pattern so a partial write
 cannot corrupt the user's ``config.toml``.
 
-Secret values (POSTGRES_PASSWORD, SLACK_*_TOKEN, anything matching ``*token*``
+Secret values (POSTGRES_PASSWORD, legacy SLACK_*_TOKEN, anything matching ``*token*``
 ``*password*`` ``*secret*`` in the dotted path) are *never* written by this
 module — they must live in environment variables or be edited into the file
 directly. The defense-in-depth check is "explicit allowlist *and* pattern
@@ -46,7 +46,7 @@ _SECRET_KEYS: frozenset[str] = frozenset(
 )
 
 # Token-prefix substrings used to mask values in `argos config list`. Even if a
-# user puts a token in a non-secret field like ``slack.channel_id``, list output
+# user puts a token in a non-secret free-form field, list output
 # should not echo it back in plaintext.
 _TOKEN_PREFIXES: tuple[str, ...] = ("xoxb-", "xapp-", "xoxa-", "xoxp-", "xoxs-")
 

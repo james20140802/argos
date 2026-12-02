@@ -334,7 +334,7 @@ async def test_count_new_since_counts_only_items_after_cursor() -> None:
 
 
 def test_fetch_feed_module_does_not_reference_briefed_at() -> None:
-    """Slack briefing owns ``briefed_at``; this service must not touch it."""
+    """``briefed_at`` is a legacy column of the retired Slack briefing; this service must not touch it."""
     import inspect
 
     from argos.web.services import feed as feed_mod
@@ -342,7 +342,7 @@ def test_fetch_feed_module_does_not_reference_briefed_at() -> None:
     src = inspect.getsource(feed_mod)
     assert "briefed_at" not in src, (
         "argos.web.services.feed must not reference briefed_at "
-        "(Slack briefing owns that column)"
+        "(legacy column of the retired Slack briefing)"
     )
 
 

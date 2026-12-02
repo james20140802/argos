@@ -12,18 +12,13 @@ def _noninteractive(monkeypatch):
     monkeypatch.setenv("ARGOS_INIT_NONINTERACTIVE", "1")
 
 
-def test_run_full_invokes_all_seven_steps_in_order(tmp_path, monkeypatch):
+def test_run_full_invokes_all_six_steps_in_order(tmp_path, monkeypatch):
     order = []
     monkeypatch.setattr(wizard, "run_precheck_step", lambda: order.append("precheck"))
     monkeypatch.setattr(
         wizard,
         "run_infra_step",
         lambda repo, env_path=None: order.append("infra"),
-    )
-    monkeypatch.setattr(
-        wizard,
-        "run_slack_step",
-        lambda repo, env_path=None, config_path=None: order.append("slack"),
     )
     monkeypatch.setattr(
         wizard,
@@ -47,13 +42,12 @@ def test_run_full_invokes_all_seven_steps_in_order(tmp_path, monkeypatch):
     rc = wizard.run_full(repo_root=tmp_path, env_path=tmp_path / ".env", config_path=tmp_path / "config.toml")
 
     assert rc == 0
-    assert order == ["precheck", "infra", "slack", "interests", "schedule", "healthcheck", "advanced"]
+    assert order == ["precheck", "infra", "interests", "schedule", "healthcheck", "advanced"]
 
 
 def test_run_full_returns_one_when_healthcheck_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(wizard, "run_precheck_step", lambda: None)
     monkeypatch.setattr(wizard, "run_infra_step", lambda *a, **kw: None)
-    monkeypatch.setattr(wizard, "run_slack_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_interests_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_schedule_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_healthcheck_step", lambda *a, **kw: 2)
@@ -82,7 +76,7 @@ def test_run_full_precheck_failure_exits_nonzero(tmp_path, monkeypatch, capsys):
 def test_run_full_validation_exhausted_exits_nonzero(tmp_path, monkeypatch, capsys):
     """WizardAbort from an exhausted validation loop must exit 1.
 
-    Simulates 3 wrong Slack tokens in --non-interactive mode: the validation
+    Simulates 3 wrong topic entries in --non-interactive mode: the validation
     loop raises plain WizardAbort which should propagate as exit code 1.
     """
     def boom(*a, **kw):
@@ -90,7 +84,7 @@ def test_run_full_validation_exhausted_exits_nonzero(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr(wizard, "run_precheck_step", lambda: None)
     monkeypatch.setattr(wizard, "run_infra_step", lambda *a, **kw: None)
-    monkeypatch.setattr(wizard, "run_slack_step", boom)
+    monkeypatch.setattr(wizard, "run_interests_step", boom)
     rc = wizard.run_full(repo_root=tmp_path)
     assert rc == 1
     assert "validation failed" in capsys.readouterr().out
@@ -201,7 +195,6 @@ def test_run_full_threads_config_path_to_schedule_step(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wizard, "run_precheck_step", lambda: None)
     monkeypatch.setattr(wizard, "run_infra_step", lambda *a, **kw: None)
-    monkeypatch.setattr(wizard, "run_slack_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_interests_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_schedule_step", fake_schedule_step)
     monkeypatch.setattr(wizard, "run_healthcheck_step", lambda *a, **kw: 0)
@@ -239,13 +232,13 @@ def test_run_reconfigure_dispatches_to_advanced(tmp_path, monkeypatch):
     assert order == ["advanced", "healthcheck"]
 
 
-def test_run_reconfigure_slack_rebuilds_db_engine_from_env_path(tmp_path, monkeypatch):
-    """run_reconfigure('slack', env_path=tmp_env) must refresh the DB engine
+def test_run_reconfigure_interests_rebuilds_db_engine_from_env_path(tmp_path, monkeypatch):
+    """run_reconfigure('interests', env_path=tmp_env) must refresh the DB engine
     from tmp_env before the healthcheck, so db_ping targets the correct host.
 
     A non-default env_path with POSTGRES_PORT=9999 is supplied; after
     run_reconfigure returns we assert the module-level engine URL reflects
-    port 9999.  No real DB or Slack calls are made.
+    port 9999.  No real DB calls are made.
     """
     import argos.database as db_module
 
@@ -260,15 +253,15 @@ def test_run_reconfigure_slack_rebuilds_db_engine_from_env_path(tmp_path, monkey
         """)
     )
 
-    monkeypatch.setattr(wizard, "run_slack_step", lambda *a, **kw: None)
+    monkeypatch.setattr(wizard, "run_interests_step", lambda *a, **kw: None)
     monkeypatch.setattr(wizard, "run_healthcheck_step", lambda *a, **kw: 0)
 
-    rc = wizard.run_reconfigure("slack", repo_root=tmp_path, env_path=env_file)
+    rc = wizard.run_reconfigure("interests", repo_root=tmp_path, env_path=env_file)
     assert rc == 0
 
     url_str = str(db_module.engine.url)
     assert ":9999/" in url_str, (
-        f"expected port 9999 in engine URL after run_reconfigure('slack'), got: {url_str}"
+        f"expected port 9999 in engine URL after run_reconfigure('interests'), got: {url_str}"
     )
 
 
@@ -280,7 +273,7 @@ def test_run_full_summary_points_at_web_login_token(tmp_path, monkeypatch, capsy
     monkeypatch.setenv(auth.TOKEN_FILE_ENV, str(token_path))
     for name in ("run_precheck_step", "run_schedule_step"):
         monkeypatch.setattr(wizard, name, lambda *a, **k: None)
-    for name in ("run_infra_step", "run_slack_step", "run_interests_step", "run_advanced_step"):
+    for name in ("run_infra_step", "run_interests_step", "run_advanced_step"):
         monkeypatch.setattr(wizard, name, lambda *a, **k: None)
     monkeypatch.setattr(wizard, "run_healthcheck_step", lambda *a, **k: 0)
     monkeypatch.setattr(wizard, "_user_config", lambda path=None: {})

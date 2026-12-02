@@ -124,117 +124,6 @@ def _print_run_summary(summary, elapsed: float, failed: bool = False) -> None:
     print(f"소요 시간: {_format_duration(elapsed)}")
 
 
-async def _dispatch_succession_alerts(alerts: list, session) -> None:
-    """Forward succession alerts to the Slack dispatcher (ARG-104).
-
-    Defined as a thin indirection so callers (and unit tests) have a single
-    seam to patch.  The full Slack implementation lives in ARG-104; this
-    placeholder only logs in environments where Slack creds are not wired up,
-    which keeps `argos run` working out-of-the-box.
-    """
-    if not alerts:
-        return
-    try:
-        from argos.slack.app import build_app
-        from argos.slack.services.track_check import post_track_update
-    except ImportError as exc:
-        logging.getLogger(__name__).warning(
-            "succession alerts (%d) skipped — Slack layer unavailable: %r",
-            len(alerts), exc,
-        )
-        return
-
-    try:
-        app = build_app()
-    except Exception as exc:  # noqa: BLE001
-        # build_app() raises when Slack tokens / signing secret are absent.
-        # Surface a single warning and move on — succession alerts are
-        # advisory and must never block `argos run`.
-        logging.getLogger(__name__).warning(
-            "succession alerts (%d) skipped — Slack app build failed: %r",
-            len(alerts), exc,
-        )
-        return
-
-    channel = settings.user.slack.channel_id
-    if not channel:
-        logging.getLogger(__name__).warning(
-            "succession alerts (%d) skipped — no Slack channel configured",
-            len(alerts),
-        )
-        return
-
-    try:
-        await post_track_update(app, channel, alerts, session)
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
-            "succession alert dispatch failed: %r", exc
-        )
-
-
-async def _dispatch_signal_matches(new_item_ids: list, session) -> None:
-    """Forward signal matches to the Slack dispatcher (ARG-117).
-
-    Calls ``match_signals`` to find Keep-ed assets similar to the newly-saved
-    TechItems, then dispatches Slack messages via ``post_signal_update``.
-    Mirrors the pattern of :func:`_dispatch_succession_alerts`:
-
-    - ``build_app()`` failure → warning log, skip (no Slack creds).
-    - Empty channel → warning log, skip.
-    - Dispatcher exception → warning log, skip (never blocks the run).
-    """
-    if not new_item_ids:
-        return
-    try:
-        from argos.slack.app import build_app
-        from argos.slack.services.track_check import match_signals, post_signal_update
-    except ImportError as exc:
-        logging.getLogger(__name__).warning(
-            "signal match dispatch skipped — Slack layer unavailable: %r", exc
-        )
-        return
-
-    # Validate Slack readiness before the expensive pgvector scan so we skip
-    # the DB work entirely when dispatch is impossible.
-    try:
-        app = build_app()
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
-            "signal match dispatch skipped — Slack app build failed: %r", exc,
-        )
-        return
-
-    channel = settings.user.slack.channel_id
-    if not channel:
-        logging.getLogger(__name__).warning(
-            "signal match dispatch skipped — no Slack channel configured",
-        )
-        return
-
-    try:
-        matches = await match_signals(session, new_item_ids)
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
-            "signal match query failed: %r", exc
-        )
-        return
-
-    if not matches:
-        return
-
-    logging.getLogger(__name__).info(
-        "signal match: %d match(es) found for %d new item(s)",
-        len(matches), len(new_item_ids),
-    )
-
-    try:
-        await post_signal_update(app, channel, matches, session)
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).warning(
-            "signal match dispatch failed: %r", exc
-        )
-
-
 async def _run(
     dynamic_urls: list[str] | None,
     *,
@@ -296,38 +185,6 @@ async def _run(
                 dynamic_urls=dynamic_urls or None,
                 progress=progress,
             )
-            # ARG-103: forward succession alerts to the Slack dispatcher (ARG-104).
-            # Pass the same session so post_track_update can write track_history
-            # rows transactionally with the rest of the run.
-            alerts = getattr(summary, "succession_alerts", None) or []
-            if alerts:
-                await _dispatch_succession_alerts(alerts, session)
-                # commit any track_history rows written by the dispatcher
-                try:
-                    await session.commit()
-                except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).warning(
-                        "commit after succession alert dispatch failed",
-                        exc_info=True,
-                    )
-
-            # ARG-117: signal-match dispatch — compare newly-saved items against
-            # Keep-ed assets using pgvector cosine similarity.
-            new_item_ids = [
-                s["saved_item_id"]
-                for s in results
-                if s.get("saved") and s.get("saved_item_id")
-            ]
-            if new_item_ids:
-                await _dispatch_signal_matches(new_item_ids, session)
-                try:
-                    await session.commit()
-                except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).warning(
-                        "commit after signal match dispatch failed",
-                        exc_info=True,
-                    )
-
             # ARG-210: 교차 검증 — 최근 아이템의 다른-도메인 유사 수 갱신 + 재합성.
             from argos.brain.corroboration import update_corroboration
             try:
@@ -738,7 +595,7 @@ def _build_status_parser(sub: argparse._SubParsersAction) -> None:
         "status",
         help="Summarise the last scheduled run/brief results from their logs",
         description=(
-            "Read ~/Library/Logs/argos/{run,brief,brief-weekly}.log and print the "
+            "Read ~/Library/Logs/argos/{run,brief}.log and print the "
             "last result, last success time, and processed counts for each job — "
             "no manual log tailing needed."
         ),
@@ -759,7 +616,7 @@ def _build_init_parser(sub: argparse._SubParsersAction) -> None:
 
     init_p = sub.add_parser(
         "init",
-        help="Interactive bootstrap (Postgres + Ollama + Slack + schedule + healthcheck)",
+        help="Interactive bootstrap (Postgres + Ollama + interests + schedule + healthcheck)",
         description=(
             "Walk a 6-step wizard that sets up Argos end-to-end on a fresh machine.\n\n"
             "Use --reconfigure to re-run only one section (the wizard always tails "
@@ -1182,7 +1039,7 @@ def _build_portfolio_parser(
 
 async def _portfolio(category: str | None, sort: str) -> int:
     from argos.models.tech_item import CategoryType
-    from argos.slack.services.briefing_query import fetch_user_portfolio
+    from argos.services.portfolio_query import fetch_user_portfolio
 
     category_enum: CategoryType | None = None
     if category is not None:
@@ -1199,7 +1056,7 @@ async def _portfolio(category: str | None, sort: str) -> int:
         )
 
     if not results:
-        print("Keep된 자산이 없습니다. Slack에서 항목을 Keep해 포트폴리오를 만들어보세요.")
+        print("Keep된 자산이 없습니다. 웹앱에서 항목을 Keep해 포트폴리오를 만들어보세요.")
         return 0
 
     # Group by category
@@ -1290,7 +1147,7 @@ def _build_stats_parser(
 
 async def _stats(days: int) -> int:
     """Render the stats dashboard for the last *days* days."""
-    from argos.slack.services.stats_query import fetch_stats_summary, safe_pct
+    from argos.services.stats_query import fetch_stats_summary, safe_pct
 
     async with AsyncSessionLocal() as session:
         data = await fetch_stats_summary(session, days=days)
@@ -3021,7 +2878,7 @@ def _cmd_schedule_install(args: argparse.Namespace) -> int:
     except SchedulerError as exc:
         print(f"Scheduler error: {exc}", file=sys.stderr)
         return EXIT_GENERIC
-    scheduled = "com.argos.run, com.argos.brief, com.argos.brief-weekly"
+    scheduled = "com.argos.run, com.argos.brief"
     correction = getattr(user_config, "correction", None)
     if correction is not None and correction.enabled:
         scheduled += ", com.argos.correct"
@@ -3036,7 +2893,6 @@ def _cmd_schedule_install(args: argparse.Namespace) -> int:
 _SCHEDULE_LABELS: tuple[str, ...] = (
     "com.argos.run",
     "com.argos.brief",
-    "com.argos.brief-weekly",
     "com.argos.web",
     "com.argos.correct",
     "com.argos.classify",
@@ -3048,7 +2904,7 @@ def _cmd_schedule_uninstall(_args: argparse.Namespace) -> int:
     from argos.scheduler import SchedulerError, bootout_plist
 
     failures: list[str] = []
-    for label in _SCHEDULE_LABELS:
+    for label in (*_SCHEDULE_LABELS, *scheduler.RETIRED_LABELS):
         try:
             bootout_plist(label)
             print(f"Unloaded: {label}")
@@ -3060,10 +2916,17 @@ def _cmd_schedule_uninstall(_args: argparse.Namespace) -> int:
     # so bootout alone doesn't uninstall it. Delete the file too (mirrors the
     # opt-out path in reload_schedule). com.argos.correct is deleted too: it
     # writes to the DB and must not resurrect at login after an uninstall. The
-    # other scheduled jobs (run/brief/brief-weekly) follow the existing
-    # bootout-only convention.
+    # other scheduled jobs (run/brief) follow the existing bootout-only
+    # convention.
     # com.argos.classify (ARG-313) also writes to the DB — same treatment.
-    for name in ("com.argos.web", "com.argos.correct", "com.argos.classify"):
+    # com.argos.brief-weekly was the retired Slack weekly summary (ARG-322) —
+    # nothing should bring it back, so its file goes too.
+    for name in (
+        "com.argos.web",
+        "com.argos.correct",
+        "com.argos.classify",
+        *scheduler.RETIRED_LABELS,
+    ):
         (scheduler._DEFAULT_LAUNCH_AGENTS / f"{name}.plist").unlink(missing_ok=True)
     return EXIT_GENERIC if failures else EXIT_OK
 
@@ -3122,6 +2985,13 @@ def _resolve_version() -> str:
         return "unknown"
 
 
+SLACK_RETIRED_NOTICE = (
+    "Slack 지원은 종료됐습니다 (ARG-322). 아침 브리핑은 웹앱 푸시로 옵니다 — "
+    "`argos brief`가 구독한 기기로 보냅니다. 예전 Slack 스케줄을 내리려면 "
+    "`argos schedule install`을 다시 실행하세요."
+)
+
+
 def _send_push_briefing() -> bool:
     """Push today's event digest to every subscribed device (ARG-321).
 
@@ -3141,14 +3011,13 @@ def _send_push_briefing() -> bool:
                     lookback_days=settings.user.briefing.lookback_days,
                 )
         finally:
-            # The Slack briefing runs in a second asyncio.run() on the same
-            # shared engine; a pooled connection bound to this (closed) loop
-            # would break it with "attached to a different loop".
+            # Pooled connections are bound to this (closing) loop; release them
+            # so a later asyncio.run() in the same process starts clean.
             await database.engine.dispose()
 
     try:
         result = asyncio.run(_run())
-    except Exception as exc:  # never let the push take the Slack briefing down
+    except Exception as exc:  # report the crash in brief.log instead of a traceback
         logging.getLogger("argos.web.push").exception("push briefing failed")
         print(f"Push briefing failed: {type(exc).__name__}: {exc}")
         return False
@@ -3188,24 +3057,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("-v", "--verbose", action="store_true")
 
-    sub.add_parser("slack", help="Start the Slack bot (Socket Mode)", parents=[common])
+    # ARG-322: Slack 지원 종료. 예전 명령·옵션은 받아 주되 안내만 한다
+    # (남은 launchd plist·습관으로 치는 명령이 오류로 끝나지 않게).
+    # help= 를 주지 않으면 목록 설명줄에 나오지 않는다 (SUPPRESS 는 하위 명령에서
+    # "==SUPPRESS==" 로 그대로 찍힌다).
+    sub.add_parser("slack", parents=[common])
 
     brief_p = sub.add_parser(
         "brief",
-        help="Dispatch today's briefing (web push to subscribed devices, then Slack)",
+        help="Send today's morning web push to subscribed devices",
         parents=[common],
     )
-    brief_p.add_argument("--channel", default=None, help="Override target Slack channel ID")
-    brief_p.add_argument(
-        "--push-only",
-        action="store_true",
-        help="Send only the morning web-push notification; skip Slack",
-    )
-    brief_p.add_argument(
-        "--weekly",
-        action="store_true",
-        help="Send the weekly Keep portfolio summary instead of the daily briefing",
-    )
+    brief_p.add_argument("--channel", default=None, help=argparse.SUPPRESS)
+    brief_p.add_argument("--push-only", action="store_true", help=argparse.SUPPRESS)
+    brief_p.add_argument("--weekly", action="store_true", help=argparse.SUPPRESS)
 
     _build_add_parser(sub, common)
     _build_alias_names_parser(sub, common)
@@ -3253,10 +3118,9 @@ def _build_parser() -> argparse.ArgumentParser:
 # | backfill-events | --rename-stale 이면서 --dry-run 아닐 때만 | cli._backfill_events: rename 분기만 get_event_summary_llm_client; 배정 분기(execute_backfill/plan_backfill)는 임베딩·SQL뿐 |
 # | backfill-trust | 대상, --dry-run 비대상 | cli._backfill_trust: get_llm_client()/extract_rubric_via_llm은 dry-run 반환 뒤 |
 # | recluster-events | 짝 확인이 켜졌을 때만 | cli._cmd_recluster_events -> recluster.recluster_period -> pair_check (config.pair_check_enabled 이고 유효 max_calls>0) |
-# | brief --weekly | 비대상 | slack.briefing.dispatch_weekly_briefing -> brain.weekly_report.build_weekly_keep_report: SQL 집계뿐 |
 # | alias-names | 비대상 | cli._alias_names -> alias_store.plan_aliases/apply_aliases: 이름 규칙·SQL뿐 |
 # | backfill-entities | 비대상 | cli._backfill_entities -> entity_refill.plan_refill: 규칙·spaCy 추출뿐 |
-# | search, slack, web, brief(일간), portfolio, stats, config, doctor, init, schedule, status, backup, restore, backfill-images, body-stats, refetch-bodies, backfill-digests, taxonomy show/export/rename/merge/split/delete/apply/why | 비대상 | 글 생성 모델 호출 없음(임베딩·SQL·파일·네트워크 수집). slack/Deep Dive는 제외 |
+# | search, slack(종료 안내), web, brief(웹 푸시·--weekly 종료 안내), portfolio, stats, config, doctor, init, schedule, status, backup, restore, backfill-images, body-stats, refetch-bodies, backfill-digests, taxonomy show/export/rename/merge/split/delete/apply/why | 비대상 | 글 생성 모델 호출 없음(임베딩·SQL·파일·네트워크 수집) |
 def _pair_check_may_call_llm(args: argparse.Namespace) -> bool:
     """recluster 계열 호출이 애매한 짝 확인(LLM)을 한 번이라도 부를 수 있는가."""
     config = settings.user.event_detection
@@ -3355,12 +3219,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     )
 
     if args.command == "slack":
-        rc = _apply_config_override(args)
-        if rc is not None:
-            return rc
-        from argos.main import main as slack_main
-
-        asyncio.run(slack_main())
+        print(SLACK_RETIRED_NOTICE)
         return 0
     if args.command == "web":
         return _cmd_web(args)
@@ -3369,28 +3228,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
         if getattr(args, "weekly", False):
-            from argos.slack.briefing import dispatch_weekly_briefing
-
-            ts = asyncio.run(dispatch_weekly_briefing(channel=args.channel))
-            if ts:
-                print(f"Weekly briefing sent: ts={ts}")
-            else:
-                print("Weekly briefing dispatch returned no ts")
+            # 주간 Keep 요약은 Slack 전용이었다 — 예전 com.argos.brief-weekly가
+            # 아직 남아 있어도 오류 없이 끝나게 안내만 한다.
+            print(SLACK_RETIRED_NOTICE)
             return 0
-        # ARG-321: the web push goes first and on its own — a push failure is
-        # logged and never stops the Slack briefing, which stays unchanged
-        # until it is retired (ARG-322).
-        push_ok = _send_push_briefing()
-        if getattr(args, "push_only", False):
-            return 0 if push_ok else 1
-        from argos.slack.briefing import dispatch_daily_briefing
-
-        ts = asyncio.run(dispatch_daily_briefing(channel=args.channel))
-        if ts:
-            print(f"Briefing sent: ts={ts}")
-        else:
-            print("No items today — briefing skipped")
-        return 0
+        return 0 if _send_push_briefing() else 1
     if args.command == "config":
         return _dispatch_config(args)
     if args.command == "doctor":

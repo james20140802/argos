@@ -10,7 +10,6 @@ def _stub_all_ok(monkeypatch):
     # Avoid creating the real coroutine (we never await it because run_async is stubbed).
     monkeypatch.setattr(healthcheck.runners, "db_ping", lambda: None)
     monkeypatch.setattr(healthcheck.runners, "ollama_ping", lambda host: None)
-    monkeypatch.setattr(healthcheck.runners, "slack_auth_test", lambda t: {"ok": True})
 
 
 def test_healthcheck_returns_zero_when_all_pass(tmp_path, monkeypatch, capsys):
@@ -25,7 +24,8 @@ def test_healthcheck_returns_zero_when_all_pass(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "PostgreSQL" in out
     assert "Ollama" in out
-    assert "Slack auth.test" in out
+    # ARG-322: Slack 은 더 이상 검사하지 않는다 — 옛 토큰이 .env 에 남아 있어도.
+    assert "Slack" not in out
 
 
 def test_healthcheck_returns_nonzero_on_db_failure(tmp_path, monkeypatch, capsys):
@@ -38,7 +38,6 @@ def test_healthcheck_returns_nonzero_on_db_failure(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(healthcheck.runners, "run_async", boom)
     monkeypatch.setattr(healthcheck.runners, "db_ping", lambda: None)
     monkeypatch.setattr(healthcheck.runners, "ollama_ping", lambda host: None)
-    monkeypatch.setattr(healthcheck.runners, "slack_auth_test", lambda t: {"ok": True})
     monkeypatch.setattr(healthcheck, "is_loaded", None)
 
     failures = healthcheck.run_healthcheck_step(tmp_path, env_path=env_path)
@@ -46,19 +45,6 @@ def test_healthcheck_returns_nonzero_on_db_failure(tmp_path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert "FAIL" in out
     assert "connection refused" in out
-
-
-def test_healthcheck_skips_slack_when_token_missing(tmp_path, monkeypatch, capsys):
-    env_path = tmp_path / ".env"
-    env_path.write_text("# empty\n")
-
-    _stub_all_ok(monkeypatch)
-    monkeypatch.setattr(healthcheck, "is_loaded", None)
-
-    failures = healthcheck.run_healthcheck_step(tmp_path, env_path=env_path)
-    assert failures == 0
-    out = capsys.readouterr().out
-    assert "SKIP" in out
 
 
 def test_healthcheck_uses_is_loaded_when_arg51_present(tmp_path, monkeypatch, capsys):

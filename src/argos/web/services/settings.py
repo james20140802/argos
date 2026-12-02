@@ -39,7 +39,7 @@ FieldKind = Literal["text", "list", "int", "bool", "time", "select", "weekdays"]
 # ``label`` is what the UI shows.
 Option = tuple[str, str]
 
-# 3-letter weekday names, matching BriefingConfig.weekdays / weekly_weekday and
+# 3-letter weekday names, matching BriefingConfig.weekdays and
 # the scheduler's Sun=0..Sat=6 table. Monday-first for the UI, Korean labels.
 WEEKDAY_OPTIONS: tuple[Option, ...] = (
     ("Mon", "월"), ("Tue", "화"), ("Wed", "수"), ("Thu", "목"),
@@ -81,10 +81,7 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
     FieldSpec("interests.exclusions", "제외 토픽", "list"),
     FieldSpec("briefing.time", "일일 브리핑 시각", "time"),
     FieldSpec("briefing.weekdays", "브리핑 요일", "weekdays", WEEKDAY_OPTIONS),
-    FieldSpec("briefing.limit_per_category", "카테고리별 항목 수", "int"),
     FieldSpec("briefing.lookback_days", "조회 기간 (일)", "int"),
-    FieldSpec("briefing.weekly_enabled", "주간 브리핑 사용", "bool"),
-    FieldSpec("briefing.weekly_weekday", "주간 브리핑 요일", "select", WEEKDAY_OPTIONS),
     FieldSpec("run.time", "수집 실행 시각", "time"),
     FieldSpec("run.daily_limit", "일일 수집 한도", "int"),
     FieldSpec("slack.summary_language", "요약 언어", "select", LANGUAGE_OPTIONS),

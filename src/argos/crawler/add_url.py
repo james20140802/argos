@@ -1,7 +1,7 @@
 """Shared service for `argos add <URL>` — manual URL pipeline injection (ARG-105).
 
-Provides a single async entry point :func:`add_url` callable from both the
-CLI (`argos add <URL>`) and the Slack slash command (`/argos add <URL>`).
+Provides a single async entry point :func:`add_url` callable from the
+CLI (`argos add <URL>`).
 
 Pipeline:
     1. Parse URL + scheme whitelist (http/https only).

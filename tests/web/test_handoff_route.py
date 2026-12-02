@@ -12,7 +12,7 @@ import uuid
 from starlette.testclient import TestClient
 
 from argos.models.user_asset import AssetStatus
-from argos.slack.services.asset_transition import TransitionOutcome
+from argos.services.asset_transition import TransitionOutcome
 from argos.web.app import _get_session, _is_replace_successor, build_web_app
 
 

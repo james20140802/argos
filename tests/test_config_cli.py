@@ -86,15 +86,15 @@ def test_set_then_get_roundtrip(tmp_path, capsys):
 
 
 def test_set_invalid_value_returns_validation_exit(tmp_path, capsys):
-    """`briefing.limit_per_category = 0` violates Field(ge=1) — exit 3."""
+    """`briefing.lookback_days = 0` violates Field(ge=1) — exit 3."""
     cfg = tmp_path / "config.toml"
     # Seed the file with a valid value first.
-    run_cli("config", "--config", str(cfg), "set", "briefing.limit_per_category", "5")
+    run_cli("config", "--config", str(cfg), "set", "briefing.lookback_days", "5")
     capsys.readouterr()
     original = cfg.read_bytes()
 
     rc = run_cli(
-        "config", "--config", str(cfg), "set", "briefing.limit_per_category", "0"
+        "config", "--config", str(cfg), "set", "briefing.lookback_days", "0"
     )
     err = capsys.readouterr().err
     assert rc == 3
@@ -197,9 +197,9 @@ def test_get_rejects_secret_keys(tmp_path, capsys):
 
 def test_list_masks_token_values(tmp_path, capsys):
     cfg = tmp_path / "config.toml"
-    # Seed channel_id with an xoxb-prefixed string (free-form str field) to
-    # exercise the value-prefix masking branch.
-    cfg.write_text('[slack]\nchannel_id = "xoxb-fake-token-12345"\n')
+    # Seed a free-form str field with an xoxb-prefixed string to exercise the
+    # value-prefix masking branch.
+    cfg.write_text('[slack]\nsummary_language = "xoxb-fake-token-12345"\n')
     rc = run_cli("config", "--config", str(cfg), "list")
     out = capsys.readouterr().out
     assert rc == 0
@@ -210,7 +210,7 @@ def test_list_masks_token_values(tmp_path, capsys):
 
 def test_list_masks_xapp_prefix(tmp_path, capsys):
     cfg = tmp_path / "config.toml"
-    cfg.write_text('[slack]\nchannel_id = "xapp-1-AAA"\n')
+    cfg.write_text('[slack]\nsummary_language = "xapp-1-AAA"\n')
     run_cli("config", "--config", str(cfg), "list")
     out = capsys.readouterr().out
     assert "xapp-***" in out

@@ -165,13 +165,12 @@ def test_one_job_failure_does_not_stop_the_rest(monkeypatch):
     assert {
         "com.argos.run",
         "com.argos.brief",
-        "com.argos.brief-weekly",
         "com.argos.correct",
         "com.argos.classify",
     } <= fake.loaded
     assert ("bootstrap", "com.argos.classify") in fake.calls
     msg = str(exc_info.value)
-    assert "1 of 6" in msg
+    assert "1 of 5" in msg
     assert "com.argos.web" in msg and "Input/output error" in msg
     loaded_line = msg.split("Loaded:", 1)[1]
     assert "com.argos.classify" in loaded_line
@@ -186,7 +185,7 @@ def test_every_failure_is_listed(monkeypatch):
         reload_schedule(_config())
 
     msg = str(exc_info.value)
-    assert "2 of 6" in msg
+    assert "2 of 5" in msg
     assert "  - com.argos.brief:" in msg
     assert "  - com.argos.web:" in msg
     assert "com.argos.classify" in fake.loaded

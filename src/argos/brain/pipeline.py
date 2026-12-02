@@ -282,7 +282,7 @@ async def run_batch_brain_pipeline(
     → trust-score gate → batch genealogy (32B × 1 swap) → per-item save.
 
     The single-URL run_brain_pipeline is preserved for backwards compatibility
-    and single-URL callers (e.g. tests, future Slack Deep-Dive paths).
+    and single-URL callers (e.g. tests).
 
     The returned list is in **assignment order, not input order** — before Stage 4
     the states are sorted by ``(published_at, source_url)`` so event assignment is

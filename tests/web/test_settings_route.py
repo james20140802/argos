@@ -29,7 +29,7 @@ def _load_toml(path):
 
 
 def test_get_settings_renders_full_page(cfg):
-    config_store.set_value(cfg, "slack.channel_id", "xoxb-secret")
+    config_store.set_value(cfg, "ollama.host", "xoxb-secret")
     client = TestClient(build_web_app())
 
     resp = client.get("/settings")
@@ -72,25 +72,39 @@ def test_explicit_config_path_wins_over_default(tmp_path, monkeypatch):
     assert not default_path.exists()  # default file untouched
 
 
-def test_checkbox_uncheck_with_marker_disables_bool(cfg):
-    # weekly_enabled defaults to True; a full-form POST whose checkbox is absent
+@pytest.fixture
+def bool_field(monkeypatch):
+    """No shipped field is a bool since the Slack weekly toggle went away
+    (ARG-322); register one so the checkbox path stays covered."""
+    from argos.web import app as app_mod
+    from argos.web.services import settings as svc
+
+    fields = (*svc.EDITABLE_FIELDS, svc.FieldSpec("triage.preflight_filter", "사전 필터", "bool"))
+    monkeypatch.setattr(svc, "EDITABLE_FIELDS", fields)
+    monkeypatch.setattr(svc, "_EDITABLE_KEYS", frozenset(f.key for f in fields))
+    monkeypatch.setattr(app_mod, "EDITABLE_FIELDS", fields)
+    return "triage.preflight_filter"
+
+
+def test_checkbox_uncheck_with_marker_disables_bool(cfg, bool_field):
+    # preflight_filter defaults to True; a full-form POST whose checkbox is absent
     # but whose hidden marker is present is an intentional uncheck.
     client = TestClient(build_web_app())
 
     resp = client.post(
         "/settings",
-        data={"briefing.weekly_enabled__present": "1"},  # marker, checkbox off
+        data={f"{bool_field}__present": "1"},  # marker, checkbox off
         follow_redirects=False,
     )
 
     assert resp.status_code == 303
-    assert config_store.get_value(cfg, "briefing.weekly_enabled") is False
+    assert config_store.get_value(cfg, bool_field) is False
 
 
-def test_partial_post_without_marker_leaves_bool_untouched(cfg):
+def test_partial_post_without_marker_leaves_bool_untouched(cfg, bool_field):
     # A partial / non-browser POST that omits the checkbox marker must not flip
-    # weekly_enabled off as a side effect of changing an unrelated field.
-    config_store.set_value(cfg, "briefing.weekly_enabled", "true")
+    # the bool off as a side effect of changing an unrelated field.
+    config_store.set_value(cfg, bool_field, "true")
     client = TestClient(build_web_app())
 
     resp = client.post(
@@ -98,7 +112,7 @@ def test_partial_post_without_marker_leaves_bool_untouched(cfg):
     )
 
     assert resp.status_code == 303
-    assert config_store.get_value(cfg, "briefing.weekly_enabled") is True
+    assert config_store.get_value(cfg, bool_field) is True
 
 
 def test_post_weekdays_multi_checkbox_joins_to_list(cfg):
@@ -158,7 +172,10 @@ def test_get_renders_richer_controls(cfg):
 
     assert 'type="time"' in body  # briefing.time / run.time
     assert 'class="daypicker"' in body  # briefing.weekdays toggle group
-    assert 'name="briefing.weekly_weekday"' in body and "<select" in body
+    assert 'name="slack.summary_language"' in body and "<select" in body
+    # ARG-322: Slack-only briefing knobs are gone from the form.
+    for gone in ("weekly_enabled", "weekly_weekday", "limit_per_category"):
+        assert gone not in body
 
 
 def test_post_empty_time_rerenders_400(cfg):
@@ -198,7 +215,7 @@ def test_post_invalid_rerenders_400_with_inline_error(cfg):
 
     resp = client.post(
         "/settings",
-        data={"briefing.limit_per_category": "0"},  # ge=1 violation
+        data={"briefing.lookback_days": "0"},  # ge=1 violation
         follow_redirects=False,
     )
 

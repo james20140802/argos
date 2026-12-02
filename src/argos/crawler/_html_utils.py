@@ -4,7 +4,7 @@ Public API
 ----------
 - ``clean_title(text: str | None) -> str``
     Strip HTML tags and decode HTML entities from a raw title string,
-    returning a normalised plain-text value safe for DB storage and Slack
+    returning a normalised plain-text value safe for DB storage and
     rendering.
 """
 from __future__ import annotations

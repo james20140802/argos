@@ -134,7 +134,7 @@ async def fetch_portfolio(
     # (e.g. Archive→Keep) would falsely surface as a "new signal" and move the
     # asset into the active group.  Imported lazily so app construction does not
     # pull ``argos.database`` into the import graph (release CI has no Postgres).
-    from argos.slack.services.track_check import SIGNAL_MATCHED, SUCCESSION_ALERTED
+    from argos.models.track_history import SIGNAL_MATCHED, SUCCESSION_ALERTED
 
     signal_sentinels = (SUCCESSION_ALERTED, SIGNAL_MATCHED)
 

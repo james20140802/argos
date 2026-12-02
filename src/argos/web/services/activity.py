@@ -58,10 +58,8 @@ async def fetch_activity(
     session: AsyncSession, limit: int = ACTIVITY_LIMIT
 ) -> list[ActivityEntry]:
     """Return the most recent global signal-alert rows, newest first."""
-    # Lazy import keeps the web layer decoupled from the slack module (mirrors
-    # detail.py / portfolio.py): importing track_check at module scope pulls
-    # argos.database into the import graph, and release CI has no Postgres.
-    from argos.slack.services.track_check import SIGNAL_MATCHED, SUCCESSION_ALERTED
+    # 옛 계승·유사 신호 알림 표식 (ARG-322 이전에 쌓인 기록).
+    from argos.models.track_history import SIGNAL_MATCHED, SUCCESSION_ALERTED
 
     Matched = aliased(TechItem)
     stmt = (

@@ -7,12 +7,17 @@ import pytest
 
 from argos.models.track_history import TrackHistory
 from argos.models.user_asset import AssetStatus, UserAsset
-from argos.slack.services.asset_transition import (
+from argos.services.asset_transition import (
     ToggleOutcome,
     TransitionOutcome,
     toggle_asset,
     transition_asset,
 )
+
+
+@pytest.fixture
+def tech_id():
+    return uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
 
 def _mock_session(

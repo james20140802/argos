@@ -1,7 +1,6 @@
 """FastAPI app factory for the Argos web layer (ARG-133).
 
-Mirrors the structure of `argos.slack.app`: a single `build_web_app()`
-factory that registers routes, mounts static assets, and wires the
+A single `build_web_app()` factory that registers routes, mounts static assets, and wires the
 Jinja2 template environment. The factory deliberately does NOT open a
 DB connection at construction time — the shared async engine in
 `argos.database` is lazy and is only touched by request handlers that
@@ -157,12 +156,12 @@ async def _tech_page_context(
 
 
 async def transition_asset(session, tech_id: uuid.UUID, target_status):
-    """Lazy shim — delegates to argos.slack.services.asset_transition.
+    """Lazy shim — delegates to argos.services.asset_transition.
 
     Defined at module level so tests can monkeypatch ``argos.web.app.transition_asset``
     without triggering an eager ``argos.database`` import at app-construction time.
     """
-    from argos.slack.services.asset_transition import (
+    from argos.services.asset_transition import (
         transition_asset as _real_transition_asset,
     )
 
@@ -184,12 +183,12 @@ async def resolve_event(session, event_id: uuid.UUID) -> uuid.UUID:
 async def toggle_asset(
     session, tech_id: uuid.UUID, target_status, *, currently_active: bool = False
 ):
-    """Lazy shim — delegates to argos.slack.services.asset_transition.toggle_asset.
+    """Lazy shim — delegates to argos.services.asset_transition.toggle_asset.
 
     Kept at module level (like ``transition_asset``) so tests can monkeypatch
     ``argos.web.app.toggle_asset`` without an eager ``argos.database`` import.
     """
-    from argos.slack.services.asset_transition import toggle_asset as _real_toggle_asset
+    from argos.services.asset_transition import toggle_asset as _real_toggle_asset
 
     return await _real_toggle_asset(
         session, tech_id, target_status, currently_active=currently_active
@@ -1329,7 +1328,7 @@ def build_web_app(
         # ``_get_session`` only opens and closes the AsyncSession; it does not
         # auto-commit. Without this explicit commit the change is rolled back
         # when the request dependency closes, so a reload would still see the
-        # old status. The Slack handlers commit after the same service call.
+        # old status.
         await session.commit()
 
         # Reload so the re-rendered card reflects the fresh status (or its
@@ -1430,7 +1429,7 @@ def build_web_app(
         session=Depends(_get_session),
     ) -> HTMLResponse:
         from argos.models.user_asset import AssetStatus
-        from argos.slack.services.asset_transition import TransitionOutcome
+        from argos.services.asset_transition import TransitionOutcome
 
         try:
             parsed_id = uuid.UUID(user_asset_id)
@@ -1561,7 +1560,7 @@ def build_web_app(
         # harmless and still 200. Returning before commit discards the pending
         # successor Keep (the session rolls back on close), like the other
         # early-return guards.
-        from argos.slack.services.asset_transition import TransitionOutcome
+        from argos.services.asset_transition import TransitionOutcome
 
         archived = await transition_asset(
             session, predecessor_tech_id, AssetStatus.ARCHIVED

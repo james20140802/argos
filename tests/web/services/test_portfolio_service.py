@@ -223,7 +223,7 @@ def test_recent_signal_window_is_7_days() -> None:
 # session.execute and assert both sentinel literals are bound into the SQL.
 @pytest.mark.asyncio
 async def test_signal_subqueries_filter_on_sentinels() -> None:
-    from argos.slack.services.track_check import SIGNAL_MATCHED, SUCCESSION_ALERTED
+    from argos.models.track_history import SIGNAL_MATCHED, SUCCESSION_ALERTED
 
     session = _make_session([])
     await fetch_portfolio(session)

@@ -72,7 +72,7 @@ async def test_archived_asset_signal_drops_out_of_ticker():
     if not _db_reachable(_DB_URL):
         pytest.skip("pgvector DB not reachable — skipping activity DB integration test")
 
-    from argos.slack.services.track_check import SIGNAL_MATCHED
+    from argos.models.track_history import SIGNAL_MATCHED
 
     kept_tech = uuid.uuid4()
     archived_tech = uuid.uuid4()
