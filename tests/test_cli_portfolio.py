@@ -69,7 +69,7 @@ def test_portfolio_command_returns_zero_on_success(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -86,7 +86,7 @@ def test_portfolio_command_accepts_config_flag():
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
         patch("argos.cli._apply_config_override", return_value=None) as mock_override,
@@ -117,7 +117,7 @@ def test_portfolio_empty_state_prints_friendly_message_and_exits_zero(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -141,7 +141,7 @@ def test_portfolio_output_contains_header_with_count(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -160,7 +160,7 @@ def test_portfolio_output_contains_title(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -178,7 +178,7 @@ def test_portfolio_output_contains_kept_date(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -196,7 +196,7 @@ def test_portfolio_output_shows_dash_when_no_last_signal(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -214,7 +214,7 @@ def test_portfolio_output_shows_last_signal_date_when_present(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -232,7 +232,7 @@ def test_portfolio_shows_category_header_when_items_exist(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -251,7 +251,7 @@ def test_portfolio_does_not_show_empty_category_headers(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -275,7 +275,7 @@ def test_portfolio_category_alpha_calls_fetch_with_alpha_enum(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -292,7 +292,7 @@ def test_portfolio_category_mainstream_calls_fetch_with_mainstream_enum(capsys):
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -309,7 +309,7 @@ def test_portfolio_no_category_calls_fetch_with_none():
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -337,7 +337,7 @@ def test_portfolio_sort_trust_calls_fetch_with_trust():
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -354,7 +354,7 @@ def test_portfolio_sort_date_default():
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):
@@ -383,7 +383,7 @@ def test_portfolio_category_and_sort_combined():
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=ctx),
         patch(
-            "argos.slack.services.briefing_query.fetch_user_portfolio",
+            "argos.services.portfolio_query.fetch_user_portfolio",
             portfolio_mock,
         ),
     ):

@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 
 from argos.models.tech_item import CategoryType
 from argos.models.user_asset import AssetStatus
-from argos.slack.services.asset_transition import ToggleOutcome
+from argos.services.asset_transition import ToggleOutcome
 from argos.web.app import _get_session, build_web_app
 from argos.web.services.event_detail import EventDetailView, EvidenceDoc
 from argos.web.services.feed import FeedItem, FeedPage

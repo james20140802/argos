@@ -50,7 +50,7 @@ def _make_stats_data(
     }
 
 
-STATS_MODULE = "argos.slack.services.stats_query.fetch_stats_summary"
+STATS_MODULE = "argos.services.stats_query.fetch_stats_summary"
 
 
 # ===========================================================================
@@ -229,40 +229,40 @@ def test_stats_days_changes_query_window(capsys):
 
 
 def test_classify_source_github():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("https://github.com/owner/repo") == "GitHub"
 
 
 def test_classify_source_github_subdomains():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("https://raw.githubusercontent.com/owner/repo/main/README.md") == "GitHub"
     assert classify_source("https://gist.github.com/user/abc123") == "GitHub"
 
 
 def test_classify_source_hn():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("https://news.ycombinator.com/item?id=12345") == "HN"
     assert classify_source("https://hacker-news.firebaseio.com/v0/item/123.json") == "HN"
 
 
 def test_classify_source_arxiv():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("https://arxiv.org/abs/2301.07041") == "arXiv"
 
 
 def test_classify_source_other_maps_to_rss():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("https://someblog.com/post/123") == "RSS"
     assert classify_source("https://techcrunch.com/article/foo") == "RSS"
 
 
 def test_classify_source_empty_url_maps_to_rss():
-    from argos.slack.services.stats_query import classify_source
+    from argos.services.stats_query import classify_source
 
     assert classify_source("") == "RSS"
 
@@ -344,13 +344,13 @@ def test_stats_keep_pass_unclassified_shown(capsys):
 
 
 def test_safe_pct_normal():
-    from argos.slack.services.stats_query import safe_pct
+    from argos.services.stats_query import safe_pct
 
     assert safe_pct(67, 142) == 47
 
 
 def test_safe_pct_zero_denominator():
-    from argos.slack.services.stats_query import safe_pct
+    from argos.services.stats_query import safe_pct
 
     result = safe_pct(0, 0)
     # Should return 0 or a sentinel, not raise
@@ -358,7 +358,7 @@ def test_safe_pct_zero_denominator():
 
 
 def test_safe_pct_full():
-    from argos.slack.services.stats_query import safe_pct
+    from argos.services.stats_query import safe_pct
 
     assert safe_pct(142, 142) == 100
 

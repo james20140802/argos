@@ -184,8 +184,9 @@ def test_init_help_lists_reconfigure_choices(capsys) -> None:
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "--reconfigure" in out
-    for section in ("infra", "slack", "interests", "schedule"):
+    for section in ("infra", "interests", "schedule"):
         assert section in out
+    assert "slack" not in out.lower()
 
 
 def test_init_full_dispatches_to_run_full(monkeypatch) -> None:
@@ -285,10 +286,7 @@ def test_brief_parser_accepts_config_flag(tmp_path) -> None:
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text("")
 
-    with patch(
-        "argos.slack.briefing.dispatch_daily_briefing",
-        new=AsyncMock(return_value=None),
-    ), patch("argos.cli._send_push_briefing", return_value=True):
+    with patch("argos.cli._send_push_briefing", return_value=True):
         rc = main(["brief", "--config", str(cfg_file)])
 
     assert rc == 0
@@ -396,10 +394,7 @@ def test_plist_program_arguments_roundtrip_through_brief_parser(
 
     cli_argv = program_args[1:]
 
-    with patch(
-        "argos.slack.briefing.dispatch_daily_briefing",
-        new=AsyncMock(return_value=None),
-    ), patch("argos.cli._send_push_briefing", return_value=True):
+    with patch("argos.cli._send_push_briefing", return_value=True):
         rc = main(cli_argv)
 
     assert rc == 0
@@ -656,8 +651,8 @@ def test_schedule_install_no_flag_invalid_schema_plist_omits_config(
     monkeypatch.setattr("argos.scheduler.shutil.which", lambda name: str(fake_bin))
 
     default_cfg = tmp_path / "config.toml"
-    # Valid TOML but schema-invalid value (limit_per_category has ge=1 constraint).
-    default_cfg.write_text("[briefing]\nlimit_per_category = 0\n")
+    # Valid TOML but schema-invalid value (lookback_days has ge=1 constraint).
+    default_cfg.write_text("[briefing]\nlookback_days = 0\n")
     monkeypatch.setattr("argos.config_store.default_config_path", lambda: default_cfg)
 
     la = tmp_path / "LaunchAgents"
@@ -897,143 +892,60 @@ def _make_saved_state(item_id=None):
 
 
 @pytest.mark.asyncio
-async def test_run_calls_dispatch_signal_matches_with_saved_ids() -> None:
-    """_run must call _dispatch_signal_matches with the saved_item_ids from results."""
+async def test_run_saves_without_any_outbound_alert() -> None:
+    """ARG-322: `argos run` no longer forwards succession / signal alerts
+    anywhere — saving new items finishes the run."""
     import uuid as _uuid
 
-    item_id = _uuid.uuid4()
-    states = [_make_saved_state(item_id)]
-    summary = _make_summary(saved_new=1)
+    from argos import cli as cli_mod
 
+    states = [_make_saved_state(_uuid.uuid4())]
+    summary = _make_summary(saved_new=1)
     mock_session = _make_run_session()
     mock_session.commit = AsyncMock()
 
-    dispatched_ids = []
-
-    async def fake_dispatch_signal_matches(new_item_ids, session):
-        dispatched_ids.extend(new_item_ids)
-
     with (
         patch("argos.cli.AsyncSessionLocal", return_value=mock_session),
         patch("argos.cli.run_full_pipeline", new=AsyncMock(return_value=(states, summary))),
-        patch("argos.cli._dispatch_signal_matches", side_effect=fake_dispatch_signal_matches),
     ):
-        from argos.cli import _run
-        rc = await _run([])
+        rc = await cli_mod._run([])
 
     assert rc == 0
-    assert dispatched_ids == [item_id]
-
-
-@pytest.mark.asyncio
-async def test_run_does_not_call_dispatch_signal_when_no_saved_items() -> None:
-    """When no new items are saved, _dispatch_signal_matches must not be called."""
-    states = [
-        {
-            "is_valid": True,
-            "saved": False,
-            "source_url": "https://example.com/item",
-            "raw_text": "",
-            "extracted_info": None,
-            "related_tech_ids": [],
-            "succession_result": None,
-        }
-    ]
-    summary = _make_summary(saved_new=0)
-
-    mock_session = _make_run_session()
-
-    dispatch_called = []
-
-    async def fake_dispatch_signal_matches(new_item_ids, session):
-        dispatch_called.append(new_item_ids)
-
-    with (
-        patch("argos.cli.AsyncSessionLocal", return_value=mock_session),
-        patch("argos.cli.run_full_pipeline", new=AsyncMock(return_value=(states, summary))),
-        patch("argos.cli._dispatch_signal_matches", side_effect=fake_dispatch_signal_matches),
-    ):
-        from argos.cli import _run
-        rc = await _run([])
-
-    assert rc == 0
-    assert dispatch_called == []
-
-
-@pytest.mark.asyncio
-async def test_dispatch_signal_matches_noop_on_empty_ids() -> None:
-    """_dispatch_signal_matches with empty list is a no-op."""
-    from argos.cli import _dispatch_signal_matches
-
-    session = AsyncMock()
-    await _dispatch_signal_matches([], session)
-    session.execute.assert_not_awaited()
+    assert not hasattr(cli_mod, "_dispatch_signal_matches")
+    assert not hasattr(cli_mod, "_dispatch_succession_alerts")
 
 
 # ---------------------------------------------------------------------------
-# `argos brief --weekly` flag (ARG-123)
+# ARG-322: `argos brief` is the morning web push only; Slack is retired.
 # ---------------------------------------------------------------------------
 
 
-def test_brief_weekly_flag_dispatches_weekly_briefing() -> None:
-    """`argos brief --weekly` must call dispatch_weekly_briefing, not the daily one."""
-    daily = AsyncMock(return_value=None)
-    weekly = AsyncMock(return_value="1700.222")
-
-    with patch("argos.slack.briefing.dispatch_daily_briefing", new=daily), patch(
-        "argos.slack.briefing.dispatch_weekly_briefing", new=weekly
-    ):
-        rc = main(["brief", "--weekly"])
-
-    assert rc == 0
-    daily.assert_not_awaited()
-    weekly.assert_awaited_once()
-
-
-def test_brief_without_weekly_dispatches_daily() -> None:
-    """`argos brief` (no flag) must still call the daily dispatcher."""
-    daily = AsyncMock(return_value="1700.daily")
-    weekly = AsyncMock(return_value=None)
-
-    with patch("argos.slack.briefing.dispatch_daily_briefing", new=daily), patch(
-        "argos.slack.briefing.dispatch_weekly_briefing", new=weekly
-    ), patch("argos.cli._send_push_briefing", return_value=True):
-        rc = main(["brief"])
-
-    assert rc == 0
-    daily.assert_awaited_once()
-    weekly.assert_not_awaited()
-
-
-def test_brief_weekly_with_channel_override() -> None:
-    """`argos brief --weekly --channel C123` must forward the channel."""
-    weekly = AsyncMock(return_value="1700.333")
-
-    with patch("argos.slack.briefing.dispatch_weekly_briefing", new=weekly), patch(
-        "argos.slack.briefing.dispatch_daily_briefing", new=AsyncMock()
-    ):
-        rc = main(["brief", "--weekly", "--channel", "C123"])
-
-    assert rc == 0
-    weekly.assert_awaited_once()
-    call_kwargs = weekly.await_args.kwargs
-    assert call_kwargs.get("channel") == "C123"
-
-
-# ---------------------------------------------------------------------------
-# ARG-321: `argos brief` pushes the morning digest first, independently of Slack.
-# ---------------------------------------------------------------------------
-
-
-def test_brief_push_only_skips_slack() -> None:
-    slack = AsyncMock(return_value="1.0")
-    with patch("argos.slack.briefing.dispatch_daily_briefing", new=slack), patch(
-        "argos.cli._send_push_briefing", return_value=True
-    ) as push:
-        rc = main(["brief", "--push-only"])
-    assert rc == 0
+def test_brief_sends_the_morning_push() -> None:
+    with patch("argos.cli._send_push_briefing", return_value=True) as push:
+        assert main(["brief"]) == 0
     push.assert_called_once()
-    slack.assert_not_called()
+
+
+def test_brief_reports_push_crash_as_failure(capsys) -> None:
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    with patch(
+        "argos.web.services.push_briefing.dispatch_push_briefing", new=boom
+    ), patch("argos.web.push.load_or_create_vapid", return_value=object()):
+        rc = main(["brief"])
+    assert rc == 1
+    assert "Push briefing failed: RuntimeError: db down" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "argv", [["brief", "--push-only"], ["brief", "--channel", "C123"]]
+)
+def test_brief_still_accepts_old_slack_flags(argv) -> None:
+    """Old plists / habits pass these flags; they must not crash argparse."""
+    with patch("argos.cli._send_push_briefing", return_value=True) as push:
+        assert main(argv) == 0
+    push.assert_called_once()
 
 
 def test_brief_push_only_reports_failure_exit_code() -> None:
@@ -1041,32 +953,31 @@ def test_brief_push_only_reports_failure_exit_code() -> None:
         assert main(["brief", "--push-only"]) == 1
 
 
-def test_brief_push_crash_does_not_block_slack(capsys) -> None:
-    slack = AsyncMock(return_value="1.0")
-
-    async def boom(*args, **kwargs):
-        raise RuntimeError("db down")
-
-    with patch("argos.slack.briefing.dispatch_daily_briefing", new=slack), patch(
-        "argos.web.services.push_briefing.dispatch_push_briefing", new=boom
-    ), patch("argos.web.push.load_or_create_vapid", return_value=object()):
-        rc = main(["brief"])
-    assert rc == 0
-    slack.assert_awaited_once()
-    assert "Push briefing failed: RuntimeError: db down" in capsys.readouterr().out
-
-
-def test_brief_weekly_does_not_push() -> None:
-    with patch(
-        "argos.slack.briefing.dispatch_weekly_briefing", new=AsyncMock(return_value="1.0")
-    ), patch("argos.cli._send_push_briefing") as push:
+def test_brief_weekly_prints_retired_notice_without_pushing(capsys) -> None:
+    with patch("argos.cli._send_push_briefing") as push:
         assert main(["brief", "--weekly"]) == 0
     push.assert_not_called()
+    assert "Slack 지원은 종료됐습니다" in capsys.readouterr().out
 
 
-def test_push_briefing_releases_db_connections_before_slack() -> None:
+def test_slack_command_prints_retired_notice(capsys) -> None:
+    assert main(["slack"]) == 0
+    assert "Slack 지원은 종료됐습니다" in capsys.readouterr().out
+
+
+def test_help_no_longer_describes_slack(capsys) -> None:
+    # The retired `slack` subcommand still parses (argparse keeps it in the
+    # usage choice list) but has no help line, and `brief` no longer mentions Slack.
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    assert "Slack bot" not in out
+    assert "then Slack" not in out
+
+
+def test_push_briefing_releases_db_connections() -> None:
     """The push runs in its own asyncio.run(); its pooled connections must be
-    disposed so the Slack briefing's later asyncio.run() can't reuse one bound
+    disposed so a later asyncio.run() in the same process can't reuse one bound
     to the closed loop."""
     from argos import database
     from argos.cli import _send_push_briefing

@@ -2,7 +2,7 @@
 
 ``run_full()`` walks the six steps in order; ``run_reconfigure(section)``
 dispatches to a single step (plus a trailing healthcheck) so users can
-re-run, say, only the Slack flow without re-prompting for Postgres.
+re-run, say, only the interests flow without re-prompting for Postgres.
 
 Both entry points are synchronous and return an integer process exit code
 so :func:`argos.cli.main` can ``sys.exit(...)`` directly.
@@ -21,7 +21,6 @@ from argos.init_wizard.steps.infra import run_infra_step
 from argos.init_wizard.steps.interests import run_interests_step
 from argos.init_wizard.steps.precheck import run_precheck_step
 from argos.init_wizard.steps.schedule import run_schedule_step
-from argos.init_wizard.steps.slack import run_slack_step
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +28,7 @@ logger = logging.getLogger(__name__)
 # Each runner factory takes (repo_root, env_path, config_path) and returns a
 # zero-arg callable so we can pass extra state in without leaking it into the
 # public signature of each step.
-RECONFIGURE_SECTIONS: tuple[str, ...] = ("infra", "slack", "interests", "schedule", "advanced")
+RECONFIGURE_SECTIONS: tuple[str, ...] = ("infra", "interests", "schedule", "advanced")
 
 
 def _repo_root() -> Path:
@@ -99,7 +98,7 @@ def run_full(
     root = repo_root or _repo_root()
     cfg_path = config_path or config_store.default_config_path()
 
-    total = 7
+    total = 6
     try:
         _print_header(1, total, "Precheck — verifying required binaries")
         run_precheck_step()
@@ -108,22 +107,19 @@ def run_full(
         run_infra_step(root, env_path=env_path)
         _rebuild_database(env_path or config_store.default_env_path())
 
-        _print_header(3, total, "Slack — bot token + channel")
-        run_slack_step(root, env_path=env_path, config_path=cfg_path)
-
-        _print_header(4, total, "Interests — language, topics, schedule")
+        _print_header(3, total, "Interests — language, topics, schedule")
         run_interests_step(config_path=cfg_path)
 
-        _print_header(5, total, "Schedule — launchd plists")
+        _print_header(4, total, "Schedule — launchd plists")
         run_schedule_step(_user_config(cfg_path))
 
-        _print_header(6, total, "Healthcheck")
+        _print_header(5, total, "Healthcheck")
         failures = run_healthcheck_step(root, env_path=env_path)
         if failures:
             print(f"\n{failures} healthcheck probe(s) failed — see above")
             return 1
 
-        _print_header(7, total, "Advanced Settings (optional)")
+        _print_header(6, total, "Advanced Settings (optional)")
         run_advanced_step(config_path=cfg_path)
 
         print("\n✓ argos init complete")
@@ -157,8 +153,6 @@ def run_reconfigure(
         _print_header(1, 2, f"Reconfigure — {section}")
         if section == "infra":
             run_infra_step(root, env_path=env_path)
-        elif section == "slack":
-            run_slack_step(root, env_path=env_path, config_path=cfg_path)
         elif section == "interests":
             run_interests_step(config_path=cfg_path)
         elif section == "schedule":

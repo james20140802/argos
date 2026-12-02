@@ -2,7 +2,7 @@
 
 The scheduler module lives in ARG-51 (a parallel PR) — until it lands,
 this step degrades gracefully: it prints a warning and returns early so the
-rest of the wizard (infra, slack, interests, healthcheck) can still complete.
+rest of the wizard (infra, interests, healthcheck) can still complete.
 Once ARG-51 merges, the ``try`` import succeeds and the step delegates
 everything to ``argos.scheduler.reload_schedule``.
 

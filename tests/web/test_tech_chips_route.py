@@ -204,7 +204,7 @@ def test_event_without_chips_has_no_chip_area(monkeypatch):
 
 def test_keep_rerender_without_chips_ok(monkeypatch):
     from argos.models.user_asset import AssetStatus
-    from argos.slack.services.asset_transition import ToggleOutcome
+    from argos.services.asset_transition import ToggleOutcome
 
     ev = _event_entry(status=AssetStatus.KEEP)
 

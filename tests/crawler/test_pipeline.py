@@ -41,13 +41,6 @@ def patched_queue(mocker):
     mocker.patch("argos.crawler.pipeline._pop_from_queue", side_effect=_fake_pop)
     mocker.patch("argos.crawler.pipeline._delete_from_queue", new=AsyncMock())
     mocker.patch("argos.crawler.pipeline._queue_count", new=AsyncMock(return_value=0))
-    # Stub the succession check so the bare AsyncMock() sessions used here
-    # don't trip over the savepoint-scoped DB call.  Tests that exercise the
-    # succession path live in test_pipeline_succession.py.
-    mocker.patch(
-        "argos.crawler.pipeline.check_succession",
-        new=AsyncMock(return_value=[]),
-    )
     return _stored
 
 
@@ -834,7 +827,6 @@ async def test_run_full_pipeline_forwards_published_at(mocker) -> None:
     mocker.patch(
         "argos.crawler.pipeline.run_batch_brain_pipeline", side_effect=_fake_batch_brain
     )
-    mocker.patch("argos.crawler.pipeline.check_succession", new=AsyncMock(return_value=[]))
     mocker.patch("argos.crawler.pipeline.is_preflight_reject", return_value=False)
 
     await pipeline.run_full_pipeline(AsyncMock())

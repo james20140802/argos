@@ -11,7 +11,7 @@ fields needed to render the in-app reader:
 * T3 (ARG-161): 🔭 related signals — 10 most recent track_history *status
   transitions* scoped to user_assets tied to the current item OR similarity
   tech ids.
-* 🔭 새 신호 (signal alerts): the Slack-pipeline alert rows in track_history
+* 🔭 새 신호 (signal alerts): the retired Slack-pipeline alert rows (pre-ARG-322) in track_history
   (``signal_matched`` / ``succession_alerted``, the same rows the portfolio
   counts to mark a card active), resolved to the matched item and linked, so
   an active card's detail page explains why it signalled.
@@ -97,7 +97,7 @@ class HistoryEntry:
 class SignalAlert:
     """One signal-alert row for the 🔭 관련 신호 → 새 신호 subsection.
 
-    These are the alert rows the Slack pipeline writes to ``track_history``
+    These are the alert rows the retired Slack pipeline wrote to ``track_history``
     (and the portfolio counts to mark an asset active):
 
     * ``kind == "signal"`` — a new tech_item matched a Keep asset. The
@@ -269,7 +269,7 @@ async def _fetch_related_history(
     """Most recent asset status *transitions* for user_assets in ``tech_ids``.
 
     ``track_history`` also carries alert-dedup bookkeeping rows written by the
-    Slack signal pipeline (``changed_to`` = ``succession_alerted`` /
+    retired Slack signal pipeline (``changed_to`` = ``succession_alerted`` /
     ``signal_matched``, the latter with a raw ``new_item_id`` UUID in
     ``changed_from``). Those are not user-facing status changes, so the
     timeline is restricted to rows whose ``changed_to`` is a real
@@ -323,7 +323,7 @@ async def _fetch_signal_alerts(
 ) -> list[SignalAlert]:
     """Most recent signal-alert rows for user_assets in ``tech_ids``.
 
-    Surfaces the alert-dedup rows the Slack pipeline writes to
+    Surfaces the alert-dedup rows the retired Slack pipeline wrote to
     ``track_history`` — the same rows the portfolio counts to mark an asset
     active — so an active card's detail page explains *why* it signalled.
 
@@ -341,10 +341,8 @@ async def _fetch_signal_alerts(
     """
     if not tech_ids:
         return []
-    # Lazy import keeps the web service decoupled from the slack module:
-    # importing ``track_check`` at module scope pulls ``argos.database`` into
-    # the import graph (release CI has no Postgres). Mirrors portfolio.py.
-    from argos.slack.services.track_check import SIGNAL_MATCHED, SUCCESSION_ALERTED
+    # 옛 계승·유사 신호 알림 표식 (ARG-322 이전에 쌓인 기록).
+    from argos.models.track_history import SIGNAL_MATCHED, SUCCESSION_ALERTED
 
     Matched = aliased(TechItem)
     stmt = (

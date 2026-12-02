@@ -1,5 +1,5 @@
-{# 🔭 관련 신호 → 새 신호 subsection. Surfaces the signal-alert rows the Slack
-   pipeline writes to track_history (the same rows that mark a portfolio card
+{# 🔭 관련 신호 → 새 신호 subsection. Surfaces the signal-alert rows the retired Slack
+   pipeline wrote to track_history (ARG-322) (the same rows that mark a portfolio card
    active), so an active card's detail page explains why it signalled.
    Rendered inside _detail_signals.html when `item.signal_alerts` is non-empty. #}
 {% if item.signal_alerts %}

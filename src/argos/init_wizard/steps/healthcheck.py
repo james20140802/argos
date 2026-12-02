@@ -1,15 +1,14 @@
-"""Step 6: end-to-end sanity probes after the wizard has finished writing config.
+"""Step 5: end-to-end sanity probes after the wizard has finished writing config.
 
 Each probe is independent — we run all of them, collect failures, then print
 a single structured table and return the failure count. The wizard caller
 turns a non-zero count into a non-zero process exit code so CI / launchd
 ``RunAtLoad`` callers can detect a broken install.
 
-The four probes are:
+The probes are:
 
 * DB ping (``SELECT 1`` via :func:`argos.init_wizard.runners.db_ping`).
 * Ollama HTTP probe (``/api/tags``).
-* Slack ``auth.test``.
 * launchd ``is_loaded`` for both Argos plists (only when ARG-51 is present).
 """
 
@@ -17,9 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from argos import config_store
 from argos.init_wizard import runners
-from argos.init_wizard.env_file import load_env
 
 try:
     from argos.scheduler import is_loaded  # type: ignore[import-not-found]
@@ -62,18 +59,10 @@ def run_healthcheck_step(
     ollama_host: str = "http://localhost:11434",
 ) -> int:
     """Run every probe and return the number of failures (0 = healthy)."""
-    env_file = env_path or config_store.default_env_path()
-    env = load_env(env_file)
-    bot_token = env.get("SLACK_BOT_TOKEN", "")
-
     rows: list[tuple[str, str, str]] = []
 
     rows.append(_probe("PostgreSQL", runners.run_async, runners.db_ping()))
     rows.append(_probe("Ollama", runners.ollama_ping, ollama_host))
-    if bot_token:
-        rows.append(_probe("Slack auth.test", runners.slack_auth_test, bot_token))
-    else:
-        rows.append(("Slack auth.test", "SKIP", "SLACK_BOT_TOKEN not set"))
 
     if is_loaded is None:
         for label in LAUNCHD_LABELS:

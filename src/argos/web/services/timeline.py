@@ -132,7 +132,7 @@ async def _fetch_signal_events(
     in Python, since SQLAlchemy has already produced the LEFT JOIN's NULLs
     for us to filter on.
     """
-    from argos.slack.services.track_check import SIGNAL_MATCHED, SUCCESSION_ALERTED
+    from argos.models.track_history import SIGNAL_MATCHED, SUCCESSION_ALERTED
 
     Matched = aliased(TechItem)
     stmt = (
@@ -316,7 +316,7 @@ async def fetch_timeline(
     # for that (asset, successor) pair only. Legacy rows (pre-ARG-204,
     # changed_from='Keep') aren't UUID-parseable and are exempt — they stay
     # as the sole surviving record for an orphaned succession fact.
-    from argos.slack.services.track_check import SUCCESSION_ALERTED
+    from argos.models.track_history import SUCCESSION_ALERTED
 
     succession_successor_ids = {e.link_tech_id for e in succession_events}
 

@@ -34,19 +34,17 @@ def test_load_view_exposes_editable_fields_with_current_values(tmp_path):
     assert {f.key for f in view.editable} == _ALLOWLIST
     assert fields["briefing.time"].value == "09:30"
     assert fields["interests.topics"].value == "llm,agents"
-    # bool renders as the string form the checkbox template expects.
-    assert fields["briefing.weekly_enabled"].value in {"true", "false"}
 
 
 def test_load_view_masks_token_value_in_readonly(tmp_path):
     cfg = tmp_path / "config.toml"
     # A token accidentally stored in a non-secret field must not echo in plaintext.
-    config_store.set_value(cfg, "slack.channel_id", "xoxb-super-secret")
+    config_store.set_value(cfg, "ollama.host", "xoxb-super-secret")
 
     view = load_settings_view(cfg)
     readonly = dict(view.readonly)
 
-    assert readonly["slack.channel_id"] == "xoxb-***"
+    assert readonly["ollama.host"] == "xoxb-***"
     # Editable keys are never duplicated into the read-only dump.
     assert not (_ALLOWLIST & set(readonly))
 
@@ -76,12 +74,12 @@ def test_apply_list_field_splits_csv(tmp_path):
 
 def test_apply_invalid_value_reports_error_and_leaves_file_unchanged(tmp_path):
     cfg = tmp_path / "config.toml"
-    config_store.set_value(cfg, "briefing.limit_per_category", "10")
+    config_store.set_value(cfg, "briefing.lookback_days", "10")
     before = cfg.read_bytes()
 
-    errors = apply_settings({"briefing.limit_per_category": "0"}, cfg)  # ge=1
+    errors = apply_settings({"briefing.lookback_days": "0"}, cfg)  # ge=1
 
-    assert "briefing.limit_per_category" in errors
+    assert "briefing.lookback_days" in errors
     # set_value validates the whole model before writing → the failing key
     # leaves the file byte-for-byte unchanged.
     assert cfg.read_bytes() == before
@@ -167,16 +165,16 @@ def test_apply_canonicalizes_unpadded_time(tmp_path):
 def test_apply_repairs_schema_invalid_on_disk_value_not_skipped(tmp_path):
     cfg = tmp_path / "config.toml"
     # A schema-invalid value on disk (ge=1 violated). UserConfig.load silently
-    # falls back to *all* defaults, so get_value/the form would show 10. Saving
-    # that 10 must actually write (repair the file) — the no-op shortcut must
-    # compare against the raw on-disk "0", not the fallback 10, or the bad value
+    # falls back to *all* defaults, so get_value/the form would show 7. Saving
+    # that 7 must actually write (repair the file) — the no-op shortcut must
+    # compare against the raw on-disk "0", not the fallback 7, or the bad value
     # would survive and break the next unrelated edit.
-    cfg.write_text("[briefing]\nlimit_per_category = 0\n", encoding="utf-8")
+    cfg.write_text("[briefing]\nlookback_days = 0\n", encoding="utf-8")
 
-    errors = apply_settings({"briefing.limit_per_category": "10"}, cfg)
+    errors = apply_settings({"briefing.lookback_days": "7"}, cfg)
 
     assert errors == {}
-    assert _load_toml(cfg)["briefing"]["limit_per_category"] == 10  # repaired
+    assert _load_toml(cfg)["briefing"]["lookback_days"] == 7  # repaired
 
 
 def test_apply_unchanged_value_is_a_noop(tmp_path):

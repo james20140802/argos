@@ -11,28 +11,21 @@ from argos.config import BriefingConfig, Secrets, Settings, UserConfig, _resolve
 def test_secrets_loads_from_env(monkeypatch):
     monkeypatch.setenv("POSTGRES_USER", "testuser")
     monkeypatch.setenv("POSTGRES_PASSWORD", "testpass")
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
-    monkeypatch.setenv("SLACK_APP_TOKEN", "xapp-test")
     s = Secrets()
     assert s.POSTGRES_USER == "testuser"
     assert s.POSTGRES_PASSWORD.get_secret_value() == "testpass"
-    assert s.SLACK_BOT_TOKEN.get_secret_value() == "xoxb-test"
-    assert s.SLACK_APP_TOKEN.get_secret_value() == "xapp-test"
 
 
 def test_secrets_never_appear_in_repr_or_str(monkeypatch):
     """Secret values must not leak through repr/str (logs, tracebacks)."""
     monkeypatch.setenv("POSTGRES_PASSWORD", "pw-SHOULD-NOT-LEAK")
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-SHOULD-NOT-LEAK")
-    monkeypatch.setenv("SLACK_APP_TOKEN", "xapp-SHOULD-NOT-LEAK")
     s = Secrets(_env_file=None)
-    for text in (repr(s), str(s), repr(s.model_dump()), f"{s.SLACK_BOT_TOKEN}"):
+    for text in (repr(s), str(s), repr(s.model_dump()), f"{s.POSTGRES_PASSWORD}"):
         assert "SHOULD-NOT-LEAK" not in text
 
 
 def test_settings_repr_masks_secrets(monkeypatch):
     monkeypatch.setenv("POSTGRES_PASSWORD", "pw-SHOULD-NOT-LEAK")
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-SHOULD-NOT-LEAK")
     st = Settings()
     assert "SHOULD-NOT-LEAK" not in repr(st)
     assert "SHOULD-NOT-LEAK" not in str(st)
@@ -42,20 +35,46 @@ def test_settings_repr_masks_secrets(monkeypatch):
 
 def test_secrets_defaults_without_env(monkeypatch):
     monkeypatch.delenv("POSTGRES_USER", raising=False)
-    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
     s = Secrets(_env_file=None)
     assert s.POSTGRES_USER == "argos"
-    assert s.SLACK_BOT_TOKEN.get_secret_value() == ""
+
+
+def test_old_env_with_slack_tokens_still_loads(tmp_path, monkeypatch):
+    """ARG-322: a pre-retirement .env keeps its Slack tokens; they are ignored
+    (not read, not an error) and the file is left untouched."""
+    env_file = tmp_path / ".env"
+    body = "POSTGRES_USER=old\nSLACK_BOT_TOKEN=xoxb-old\nSLACK_APP_TOKEN=xapp-old\n"
+    env_file.write_text(body)
+    monkeypatch.delenv("POSTGRES_USER", raising=False)
+    s = Secrets(_env_file=env_file)
+    assert s.POSTGRES_USER == "old"
+    assert not hasattr(s, "SLACK_BOT_TOKEN")
+    assert env_file.read_text() == body
+
+
+def test_old_config_with_slack_only_keys_still_loads_strictly(tmp_path):
+    """ARG-322: Slack-only keys left in config.toml (channel, weekly summary,
+    per-category count, signal threshold) neither fail nor silently reset the
+    rest of the file to defaults."""
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_bytes(
+        b'[slack]\nchannel_id = "C999"\nsummary_language = "English"\n'
+        b'[briefing]\ntime = "08:15"\nlimit_per_category = 3\n'
+        b'weekly_enabled = true\nweekly_time = "09:00"\nweekly_weekday = "Mon"\n'
+        b"[tracking]\nsignal_similarity_threshold = 0.7\n"
+    )
+    cfg = UserConfig.load_strict(path=toml_file)
+    assert cfg.slack.summary_language == "English"
+    assert cfg.briefing.time == "08:15"
 
 
 def test_user_config_loads_from_toml(tmp_path):
     toml_file = tmp_path / "config.toml"
     toml_file.write_bytes(
-        b'[slack]\nchannel_id = "C999"\nsummary_language = "English"\n'
+        b'[slack]\nsummary_language = "English"\n'
         b'[interests]\ntopics = ["RAG", "LLM"]\n'
     )
     cfg = UserConfig.load(path=toml_file)
-    assert cfg.slack.channel_id == "C999"
     assert cfg.slack.summary_language == "English"
     assert cfg.interests.topics == ["RAG", "LLM"]
 
@@ -63,7 +82,6 @@ def test_user_config_loads_from_toml(tmp_path):
 def test_user_config_falls_back_to_defaults_when_missing(tmp_path):
     missing = tmp_path / "nonexistent.toml"
     cfg = UserConfig.load(path=missing)
-    assert cfg.slack.channel_id == ""
     assert cfg.slack.summary_language == "Korean"
     assert cfg.interests.topics == []
     assert cfg.ollama.model_triage == "qwen3:8b"
@@ -79,46 +97,31 @@ def test_user_config_partial_toml_preserves_defaults(tmp_path):
     assert cfg.ollama.model_deepdive == "qwen3:32b"
 
 
-def test_briefing_config_limit_per_category_default():
-    cfg = UserConfig()
-    assert cfg.briefing.limit_per_category == 10
-
-
-def test_briefing_config_limit_per_category_toml_override(tmp_path):
+def test_briefing_config_lookback_days_rejects_non_positive(tmp_path):
     toml_file = tmp_path / "config.toml"
-    toml_file.write_bytes(b"[briefing]\nlimit_per_category = 3\n")
-    cfg = UserConfig.load(path=toml_file)
-    assert cfg.briefing.limit_per_category == 3
-    # Other briefing defaults are preserved
-    assert cfg.briefing.time == "07:00"
-
-
-def test_briefing_config_limit_per_category_rejects_non_positive(tmp_path):
-    toml_file = tmp_path / "config.toml"
-    toml_file.write_bytes(b"[briefing]\nlimit_per_category = -1\n")
+    toml_file.write_bytes(b"[briefing]\nlookback_days = 0\n")
     cfg = UserConfig.load(path=toml_file)
     # Invalid value triggers ValidationError fallback to defaults
-    assert cfg.briefing.limit_per_category == 10
+    assert cfg.briefing.lookback_days == 7
 
 
 def test_settings_facade_exposes_secrets_and_user(tmp_path, monkeypatch):
     monkeypatch.setenv("POSTGRES_USER", "facadeuser")
     toml_file = tmp_path / "config.toml"
-    toml_file.write_bytes(b'[slack]\nchannel_id = "C123"\n')
+    toml_file.write_bytes(b'[slack]\nsummary_language = "English"\n')
 
     s = Settings.__new__(Settings)
     s.secrets = Secrets(_env_file=None)
     s.user = UserConfig.load(path=toml_file)
 
     assert s.secrets.POSTGRES_USER == "facadeuser"
-    assert s.user.slack.channel_id == "C123"
+    assert s.user.slack.summary_language == "English"
 
 
 def test_user_config_falls_back_on_malformed_toml(tmp_path):
     toml_file = tmp_path / "config.toml"
-    toml_file.write_bytes(b"[slack\nchannel_id = oops\n")  # invalid TOML
+    toml_file.write_bytes(b"[slack\nsummary_language = oops\n")  # invalid TOML
     cfg = UserConfig.load(path=toml_file)
-    assert cfg.slack.channel_id == ""
     assert cfg.slack.summary_language == "Korean"
 
 
@@ -132,7 +135,7 @@ def test_user_config_falls_back_on_schema_validation_error(tmp_path):
 
 def test_user_config_falls_back_on_permission_error(tmp_path, monkeypatch):
     toml_file = tmp_path / "config.toml"
-    toml_file.write_bytes(b'[slack]\nchannel_id = "C1"\n')
+    toml_file.write_bytes(b'[slack]\nsummary_language = "English"\n')
 
     original_open = open
 
@@ -143,7 +146,7 @@ def test_user_config_falls_back_on_permission_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.open", raise_permission)
     cfg = UserConfig.load(path=toml_file)
-    assert cfg.slack.channel_id == ""
+    assert cfg.slack.summary_language == "Korean"
 
 
 def test_genealogist_config_default():
@@ -366,20 +369,6 @@ def test_rss_defaults_do_not_contain_anthropic():
 # ---------------------------------------------------------------------------
 # TrackingConfig (ARG-204) — signal_similarity_threshold
 # ---------------------------------------------------------------------------
-
-
-def test_tracking_config_default_threshold():
-    from argos.config import UserConfig
-    cfg = UserConfig()
-    assert cfg.tracking.signal_similarity_threshold == 0.85
-
-
-def test_tracking_config_override_from_toml(tmp_path):
-    from argos.config import UserConfig
-    p = tmp_path / "config.toml"
-    p.write_text("[tracking]\nsignal_similarity_threshold = 0.7\n", encoding="utf-8")
-    cfg = UserConfig.load_strict(path=p)
-    assert cfg.tracking.signal_similarity_threshold == 0.7
 
 
 def test_spa_config_loads_from_toml(tmp_path):

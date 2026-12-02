@@ -83,12 +83,6 @@ def patched_queue(mocker):
     mocker.patch("argos.crawler.pipeline._pop_from_queue", side_effect=_fake_pop)
     mocker.patch("argos.crawler.pipeline._delete_from_queue", new=delete_mock)
     mocker.patch("argos.crawler.pipeline._queue_count", new=AsyncMock(return_value=0))
-    # Succession check is advisory and DB-backed; stub it so the AsyncMock
-    # session used here doesn't trip over the savepoint-scoped call.
-    mocker.patch(
-        "argos.crawler.pipeline.check_succession",
-        new=AsyncMock(return_value=[]),
-    )
     return _stored
 
 

@@ -1,8 +1,8 @@
 """Read-side service backing the 관측 피드 screen (ARG-155).
 
 ``fetch_feed`` returns recent ``tech_items`` joined to the user's asset
-status. The service deliberately ignores the column exclusively owned by
-the Slack briefing pipeline so the two surfaces stay decoupled.
+status. The service deliberately ignores the legacy briefing timestamp
+column only the retired Slack briefing wrote (ARG-322).
 
 ARG-213 adds a second, default sort — ``"recommended"`` (feed_score DESC,
 NULLS LAST) — alongside the original ``"latest"`` (time-based) path, a
@@ -577,8 +577,8 @@ async def fetch_feed(
     evidence time, unreordered — the ARG-203 polling contract depends on this
     path staying strictly time-ordered.
 
-    The Slack briefing column is intentionally not referenced here —
-    that column is exclusively owned by the briefing pipeline.
+    The legacy briefing timestamp column (retired Slack briefing) is
+    intentionally not referenced here.
     """
     if sort not in ("recommended", "latest"):
         raise ValueError(f"invalid feed sort: {sort!r}")

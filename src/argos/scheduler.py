@@ -371,53 +371,6 @@ def render_classify_plist(
     )
 
 
-def render_brief_weekly_plist(
-    *,
-    time: str,
-    weekday: str = "Mon",
-    label: str = "com.argos.brief-weekly",
-    config_path: Path | None = None,
-    log_dir: Path | None = None,
-    working_directory: Path | None = None,
-) -> str:
-    """Render the ``argos brief --weekly`` plist as XML text (ARG-124).
-
-    Schedules a single weekly run at ``time`` on ``weekday`` (3-letter
-    day-name; mapped to Sun=0..Sat=6 via :func:`_weekday_to_launchd`).
-    ``ProgramArguments`` includes the ``--weekly`` flag so the scheduled
-    invocation dispatches the Keep portfolio summary instead of the daily
-    briefing.
-
-    Log path is ``brief-weekly.log`` under ``log_dir`` (or
-    ``~/Library/Logs/argos`` by default).
-    """
-    hour, minute = _parse_hhmm(time)
-    argos_bin = _resolve_argos_binary()
-    program_args: list[str] = [str(argos_bin), "brief", "--weekly"]
-    if config_path is not None:
-        program_args.extend(["--config", str(config_path)])
-    # Weekly = one launch per week → list-of-dicts with a single Weekday entry.
-    wd = _weekday_to_launchd(weekday)
-    calendar: list[dict[str, int]] = [
-        {"Hour": hour, "Minute": minute, "Weekday": wd}
-    ]
-    resolved_log_dir = log_dir if log_dir is not None else _DEFAULT_LOG_DIR
-    resolved_cwd = (
-        working_directory
-        if working_directory is not None
-        else _default_working_directory()
-    )
-    payload = _build_plist_dict(
-        label=label,
-        program_args=program_args,
-        calendar=calendar,
-        log_dir=resolved_log_dir,
-        log_basename="brief-weekly",
-        working_directory=resolved_cwd,
-    )
-    return plistlib.dumps(payload, fmt=plistlib.FMT_XML).decode("utf-8")
-
-
 def render_brief_plist(
     *,
     time: str,
@@ -457,7 +410,7 @@ def render_web_plist(
 ) -> str:
     """Render the persistent ``argos web`` daemon plist as XML text (ARG-165).
 
-    Unlike the run/brief/brief-weekly schedules, this plist runs at login
+    Unlike the run/brief schedules, this plist runs at login
     and is kept alive by launchd — there is no ``StartCalendarInterval``.
     """
     argos_bin = _resolve_argos_binary()
@@ -616,6 +569,21 @@ def bootout_plist(label: str) -> None:
     )
 
 
+# 지원이 끝난 launchd job. ``reload_schedule`` 과 ``argos schedule uninstall`` 이
+# 내리고 plist 파일까지 지운다.
+RETIRED_LABELS: tuple[str, ...] = ("com.argos.brief-weekly",)  # Slack 주간 요약 (ARG-322)
+
+
+def _retire_jobs() -> None:
+    for label in RETIRED_LABELS:
+        try:
+            bootout_plist(label)
+        except SchedulerError:
+            # 정리 실패가 나머지 스케줄 설치를 막으면 안 된다.
+            logger.warning("bootout of retired job %s failed", label, exc_info=True)
+        (_DEFAULT_LAUNCH_AGENTS / f"{label}.plist").unlink(missing_ok=True)
+
+
 def reload_schedule(
     user_config: Any, *, config_path: Path | None = None
 ) -> None:
@@ -638,13 +606,6 @@ def reload_schedule(
     brief_time = user_config.briefing.time
     brief_weekdays = list(user_config.briefing.weekdays)
 
-    # ARG-124: weekly Keep summary scheduling. The weekly knobs are optional
-    # so callers passing a stripped-down SimpleNamespace (tests, legacy
-    # configs) keep working — getattr falls back to spec defaults.
-    weekly_enabled = bool(getattr(user_config.briefing, "weekly_enabled", True))
-    weekly_time = getattr(user_config.briefing, "weekly_time", brief_time)
-    weekly_weekday = getattr(user_config.briefing, "weekly_weekday", "Mon")
-
     # ARG-165: opt-in persistent web daemon (default False — safe for existing
     # installs that don't have `web.launchd_enabled = true` in their config).
     web_enabled = bool(getattr(getattr(user_config, "web", None), "launchd_enabled", False))
@@ -664,9 +625,6 @@ def reload_schedule(
                 "run.time": _parse_hhmm(run_time),
                 "briefing.time": _parse_hhmm(brief_time),
             }
-            if weekly_enabled:
-                # weekly_time 은 비어 있으면 briefing.time 을 따른다.
-                others["briefing.weekly_time"] = _parse_hhmm(weekly_time or brief_time)
         except ValueError as exc:
             raise SchedulerError(f"invalid time format: {exc}") from exc
         for key, hm in others.items():
@@ -689,8 +647,6 @@ def reload_schedule(
                 "run.time": _parse_hhmm(run_time),
                 "briefing.time": _parse_hhmm(brief_time),
             }
-            if weekly_enabled:
-                others["briefing.weekly_time"] = _parse_hhmm(weekly_time or brief_time)
             if correction_enabled:
                 others["correction.time"] = _parse_hhmm(correction.time)
         except ValueError as exc:
@@ -709,9 +665,6 @@ def reload_schedule(
 
     run_plist_path = _DEFAULT_LAUNCH_AGENTS / "com.argos.run.plist"
     brief_plist_path = _DEFAULT_LAUNCH_AGENTS / "com.argos.brief.plist"
-    brief_weekly_plist_path = (
-        _DEFAULT_LAUNCH_AGENTS / "com.argos.brief-weekly.plist"
-    )
     web_plist_path = _DEFAULT_LAUNCH_AGENTS / "com.argos.web.plist"
     correct_plist_path = _DEFAULT_LAUNCH_AGENTS / "com.argos.correct.plist"
     classify_plist_path = _DEFAULT_LAUNCH_AGENTS / "com.argos.classify.plist"
@@ -732,14 +685,6 @@ def reload_schedule(
             config_path=config_path,
             working_directory=job_cwd,
         )
-        brief_weekly_xml: str | None = None
-        if weekly_enabled:
-            brief_weekly_xml = render_brief_weekly_plist(
-                time=weekly_time,
-                weekday=weekly_weekday,
-                config_path=config_path,
-                working_directory=job_cwd,
-            )
         correct_xml: str | None = None
         if correction_enabled:
             correct_xml = render_correct_plist(
@@ -759,21 +704,10 @@ def reload_schedule(
 
     install_plist(run_plist_path, run_xml)
     install_plist(brief_plist_path, brief_xml)
-    if brief_weekly_xml is not None:
-        install_plist(brief_weekly_plist_path, brief_weekly_xml)
-    else:
-        # Weekly disabled — best-effort bootout in case it was loaded by a
-        # previous install. We don't try to delete the plist file (operators
-        # might keep it for inspection) but we DO remove any loaded job.
-        try:
-            bootout_plist("com.argos.brief-weekly")
-        except SchedulerError:
-            # Tolerate cleanup failures — not enabling weekly should never
-            # break daily/run scheduling.
-            logger.warning(
-                "weekly briefing disabled; bootout of com.argos.brief-weekly failed",
-                exc_info=True,
-            )
+    # ARG-322: Slack 이 빠지며 주간 Keep 요약(com.argos.brief-weekly)도 사라졌다.
+    # 예전 install 이 올려 둔 job 은 내리고 파일도 지운다 — 남겨 두면 다음 로그인 때
+    # 다시 올라온다. 아침 푸시(com.argos.brief)는 위에서 그대로 다시 설치된다.
+    _retire_jobs()
 
     if correct_xml is not None:
         install_plist(correct_plist_path, correct_xml)
@@ -833,8 +767,6 @@ def reload_schedule(
         ("com.argos.run", run_plist_path),
         ("com.argos.brief", brief_plist_path),
     ]
-    if brief_weekly_xml is not None:
-        to_load.append(("com.argos.brief-weekly", brief_weekly_plist_path))
     if web_enabled:
         to_load.append(("com.argos.web", web_plist_path))
     if correct_xml is not None:
@@ -871,7 +803,6 @@ __all__ = [
     "is_loaded",
     "reload_schedule",
     "render_brief_plist",
-    "render_brief_weekly_plist",
     "render_classify_plist",
     "render_correct_plist",
     "render_run_plist",

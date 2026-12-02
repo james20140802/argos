@@ -212,49 +212,6 @@ def test_ollama_pull_invokes_subprocess(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# slack_auth_test
-# ---------------------------------------------------------------------------
-
-
-def test_slack_auth_test_happy_path(monkeypatch):
-    def fake_post(url, headers, timeout):
-        return httpx.Response(
-            200, json={"ok": True, "team": "test-team"}, request=httpx.Request("POST", url)
-        )
-
-    monkeypatch.setattr(runners.httpx, "post", fake_post)
-    payload = runners.slack_auth_test("xoxb-good")
-    assert payload["team"] == "test-team"
-
-
-def test_slack_auth_test_rejects_empty_token():
-    with pytest.raises(WizardStepError):
-        runners.slack_auth_test("")
-
-
-def test_slack_auth_test_raises_on_slack_error(monkeypatch):
-    def fake_post(url, headers, timeout):
-        return httpx.Response(
-            200, json={"ok": False, "error": "invalid_auth"}, request=httpx.Request("POST", url)
-        )
-
-    monkeypatch.setattr(runners.httpx, "post", fake_post)
-    with pytest.raises(WizardStepError) as excinfo:
-        runners.slack_auth_test("xoxb-bad")
-    assert "invalid_auth" in str(excinfo.value)
-
-
-def test_slack_auth_test_raises_on_network_error(monkeypatch):
-    def fake_post(url, headers, timeout):
-        raise httpx.ConnectError("no network")
-
-    monkeypatch.setattr(runners.httpx, "post", fake_post)
-    with pytest.raises(WizardStepError) as excinfo:
-        runners.slack_auth_test("xoxb-good")
-    assert "network error" in str(excinfo.value)
-
-
-# ---------------------------------------------------------------------------
 # ollama_ping
 # ---------------------------------------------------------------------------
 
