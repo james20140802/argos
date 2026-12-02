@@ -10,6 +10,35 @@ This history was reconstructed retroactively from annotated release tags
 (`git tag -n99`) and their commit ranges; entries before this file existed may be
 less granular than future ones.
 
+## [0.10.0] — 2026-12-02
+
+Slack support is retired: Argos installs and runs without Slack, and the
+morning briefing comes only as a web push. 3 commits since v0.9.0.
+
+### Removed
+- The Slack bot (`argos slack`), the Slack daily and weekly briefings, and the
+  succession / Keep similar-signal alerts after `argos run` (ARG-322).
+- The Slack step in `argos init` and the Slack check in its healthcheck.
+- Slack-only settings: `briefing.limit_per_category`, `briefing.weekly_*`,
+  `[tracking]`, `slack.channel_id`, and the `SLACK_*` tokens. The web settings
+  screen no longer shows the weekly briefing and per-category items.
+- The slack-bolt / slack-sdk dependencies.
+
+### Changed
+- `argos brief` sends only the morning web push and exits non-zero when the
+  push crashes. `argos slack` and `argos brief --weekly` print a "Slack 지원은
+  종료됐습니다" notice; the old `--channel` / `--push-only` flags are still accepted.
+- `argos status` judges the morning briefing by its push result line.
+- Keep cards no longer gain new "new signal" marks (those came from the Slack
+  alerts); earlier ones still show.
+
+### Upgrade
+- Run `argos schedule install` once after upgrading: it boots out and deletes the
+  old weekly Slack job (`com.argos.brief-weekly`) and keeps the morning push,
+  collection, correction and classify jobs.
+- Old `config.toml` / `.env` Slack entries are ignored and left in place.
+  `[slack] summary_language` is still the model output language.
+
 ## [0.9.0] — 2026-12-01
 
 An event page can now produce a deep analysis that reads every article in the

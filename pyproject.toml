@@ -1,6 +1,6 @@
 [project]
 name = "argos-scout"
-version = "0.9.0"
+version = "0.10.0"
 description = "Omni-Lens: Tech Scout - AI 기술 동향을 로컬에서 자동 추적하는 웹앱"
 readme = "README.md"
 license = { text = "MIT" }
