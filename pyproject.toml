@@ -1,11 +1,11 @@
 [project]
 name = "argos-scout"
 version = "0.9.0"
-description = "Omni-Lens: Tech Scout - AI 기술 동향 자동 추적 슬랙봇"
+description = "Omni-Lens: Tech Scout - AI 기술 동향을 로컬에서 자동 추적하는 웹앱"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10,<3.13"
-keywords = ["slack", "ai", "trend-tracking", "llm", "crawler", "pgvector"]
+keywords = ["ai", "trend-tracking", "llm", "crawler", "pgvector"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
@@ -32,7 +32,6 @@ dependencies = [
     "beautifulsoup4>=4.12",
     "langgraph>=0.2",
     "langchain-core>=0.3",
-    "slack-bolt>=1.18",
     "aiohttp>=3.9",
     "tomli>=2.0; python_version < '3.11'",
     "tomli-w>=1.0",
