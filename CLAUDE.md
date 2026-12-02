@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Argos is a local-first Slack bot that automatically tracks AI technology trends, filters hype from substance, and manages a personal "tech asset" portfolio. It runs entirely on a MacBook Pro M1 Max 32GB with **zero cloud cost**.
+Argos is a local-first web app (PWA) that automatically tracks AI technology trends, filters hype from substance, and manages a personal "tech asset" portfolio. It runs entirely on a MacBook Pro M1 Max 32GB with **zero cloud cost**.
 
 - **GitHub:** https://github.com/james20140802/argos
 - **Linear:** https://linear.app/sangchu/project/argos-be0d97316a41 (workspace: Sangchu, team: Argos, prefix: ARG)
@@ -14,7 +14,7 @@ Argos is a local-first Slack bot that automatically tracks AI technology trends,
 | 1 - Local Infra      | Docker PostgreSQL + pgvector, ORM, migrations      | pgvector/pgvector:pg16, SQLAlchemy 2.0 async, Alembic     |
 | 2 - Crawler          | Static (GitHub/HN/arXiv/RSS) + Dynamic (Playwright/SPA) fetchers | httpx, Playwright, readability-lxml               |
 | 3 - Processing Brain | Triage → Embed → Genealogist → Assign event → Save pipeline; event summary + per-type detail sections from every article body | Ollama (Qwen3-8B / 32B, gemma4:26b for event summaries), LangGraph, nomic-embed-text |
-| 4 - Slack Interface  | Daily/weekly briefing, Keep/Pass/Deep Dive actions, signal & succession alerts | slack_bolt AsyncApp, Socket Mode, Block Kit |
+| 4 - Slack Interface  | **Retired (ARG-322).** Morning briefing → web push (ARG-321), Deep Dive → web deep analysis (ARG-143) | — |
 | 5 - Web (PWA)        | Local FastAPI web layer for browsing the feed/portfolio from other devices | FastAPI, uvicorn, Jinja2, HTMX, Tailscale (HTTPS transport) |
 
 ## Project Structure
@@ -30,20 +30,21 @@ argos/
 │   ├── env.py               # async engine, auto-imports Base.metadata
 │   └── versions/
 ├── src/argos/
-│   ├── cli.py               # `argos` entry point — run / slack / brief subcommands
-│   ├── main.py              # Slack AsyncApp bootstrap (Socket Mode)
+│   ├── cli.py               # `argos` entry point — run / brief / web / ... subcommands
 │   ├── config.py            # pydantic-settings, loads .env
 │   ├── database.py          # async engine + async_sessionmaker
 │   ├── models/              # SQLAlchemy 2.0 models (tech_item, tech_succession, user_asset, track_history)
 │   ├── crawler/             # static_fetcher, dynamic_fetcher (Playwright), pipeline, _robots, user_agents
 │   ├── brain/               # LangGraph pipeline: triage → embed → genealogist → save (+ ollama_client)
-│   └── slack/               # app, blocks, briefing, handlers/, services/
+│   ├── services/            # shared services (asset_transition = Keep/Pass 전환, portfolio/stats 조회, ...)
+│   └── web/                 # FastAPI web app (PWA) + morning web push
 └── tests/
     ├── conftest.py
     ├── test_models.py       # Model unit tests (no DB required)
     ├── brain/               # triage / genealogist / ollama client coverage
     ├── crawler/             # fetchers, robots, pipeline (with fixtures)
-    └── slack/               # handlers, blocks, briefing, asset transitions
+    ├── services/            # shared services incl. asset transitions
+    └── web/                 # routes, templates, push
 ```
 
 ## Database Schema (ERD)
@@ -102,11 +103,10 @@ uv run alembic downgrade -1                              # Rollback one step
 uv run argos --version                            # Print installed package version
 uv run argos doctor                               # Pre-flight health check (Docker / Ollama / Python / macOS)
 uv run argos init                                 # Interactive 6-step bootstrap wizard (installs Playwright Chromium automatically)
-uv run argos init --reconfigure slack             # Re-run one section: infra/slack/interests/schedule
+uv run argos init --reconfigure interests         # Re-run one section: infra/interests/schedule/advanced
 uv run argos run [--url URL]...                   # Crawl → brain → save pipeline
 uv run argos add <URL> [URL ...]                  # Manually inject URL(s) into the brain pipeline
-uv run argos slack                                # Start Slack bot in Socket Mode
-uv run argos brief [--channel CID] [--weekly] [--push-only]  # Morning web push to subscribed devices, then Slack (or weekly; --push-only skips Slack)
+uv run argos brief                                # Morning web push to subscribed devices (Slack retired — `argos slack` / `brief --weekly` only print a notice)
 uv run argos web [--host] [--port]                # Start local FastAPI web app (PWA), binds 127.0.0.1 only
 uv run argos web token [--rotate] [--url BASE]   # Print/rotate the web login token (terminal only; 1 login per device)
 uv run argos search <query> [--limit] [--category] [--status]  # Semantic search over tech_items (pgvector)
@@ -149,8 +149,9 @@ uv run ruff check src tests                       # Lint
 - **Embedding dimension:** Vector(768) — matches nomic-embed-text. If switching models, update `tech_item.py` and create a new Alembic migration.
 - **Enum values:** Use PascalCase for all enum values (Mainstream, Alpha, Replace, Enhance, Fork, Keep, Tracking, Archived).
 - **Python version:** Target >=3.10,<3.13. Use `from __future__ import annotations` where needed for newer type syntax.
-- **Model turn:** 모델로 글을 만드는 CLI 진입점은 `brain/model_turn.py`의 프로세스 간 순번(flock)을 **명령 시작~끝 작업 단위**로 쥔다(대상 판정은 `cli._model_turn_job`). 임베딩 전용(`argos search`)과 Slack Deep Dive는 제외. 순번 안의 코루틴은 자동 통과(재진입).
-- **Slack handlers:** Ack within 3s, then do real work in the background. Hold the Ollama model lock across unload→query for Deep Dive so the 8B/32B swap is atomic. Asset status changes use upsert to stay concurrency-safe; every transition is logged to `track_history`. Briefings post one threaded message per item, replies stay in-thread.
+- **Model turn:** 모델로 글을 만드는 CLI 진입점은 `brain/model_turn.py`의 프로세스 간 순번(flock)을 **명령 시작~끝 작업 단위**로 쥔다(대상 판정은 `cli._model_turn_job`). 임베딩 전용(`argos search`)은 제외. 순번 안의 코루틴은 자동 통과(재진입).
+- **Asset transitions:** Keep/Pass status changes (`services/asset_transition.py`) use upsert to stay concurrency-safe; every transition is logged to `track_history`. `track_history` also holds legacy `succession_alerted` / `signal_matched` rows from the retired Slack alerts — the web timeline still reads them, nothing writes new ones.
+- **Slack is retired (ARG-322):** no Slack code or dependency. Old `SLACK_*` tokens in `.env` and `[slack] channel_id` / `briefing.weekly_*` / `[tracking]` in config.toml are ignored, never deleted. `[slack] summary_language` is still live (model output language). `schedule install` boots out and deletes the retired `com.argos.brief-weekly` job (`scheduler.RETIRED_LABELS`).
 
 ## Linear 이슈 & PR 작성 관례 — 행동의 언어
 

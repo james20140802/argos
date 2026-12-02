@@ -1,6 +1,6 @@
 # Argos
 
-AI 기술 동향을 자동 추적하고, 노이즈를 걸러 개인 기술 포트폴리오로 관리하는 로컬 Slack 봇.
+AI 기술 동향을 자동 추적하고, 노이즈를 걸러 개인 기술 포트폴리오로 관리하는 로컬 웹앱(PWA).
 M1 Max 32GB에서 완전히 로컬로 동작하며 클라우드 비용이 없습니다.
 
 ## Architecture
@@ -13,7 +13,7 @@ Processing Brain (LangGraph)
     ↓
 PostgreSQL + pgvector (Docker)
     ↓
-Slack Interface (Daily briefing + Keep/Pass/Deep Dive)
+Web App (PWA) — 피드·사건·기술 페이지, Keep/Pass, 심층 분석, 아침 웹 푸시
 ```
 
 ## Prerequisites
@@ -24,7 +24,6 @@ Argos는 로컬 머신에서 완전히 실행되므로, 아래 다섯 가지가 
 |------|------|------|
 | Docker / [Colima](https://github.com/abiosoft/colima) | 최신 | PostgreSQL + pgvector 컨테이너 실행용 |
 | [Ollama](https://ollama.com) | 최신 | Qwen3-8B / 32B 로컬 추론용 |
-| Slack 워크스페이스 | — | 봇 설치 권한 필요 |
 | Python 3.10–3.12 | >=3.10, <3.13 | 3.13은 아직 지원하지 않음 |
 | [uv](https://docs.astral.sh/uv/) | 최신 | Alembic 마이그레이션 / 부트스트랩 실행용 |
 
@@ -45,7 +44,7 @@ pipx install argos-scout
 ### Bootstrap
 
 설치 후 인터랙티브 위저드로 환경을 설정합니다 (Docker 컨테이너 기동, Alembic 마이그레이션,
-Ollama 모델 다운로드, Slack 토큰 검증, launchd 스케줄 등록까지 한 번에 진행합니다).
+Ollama 모델 다운로드, launchd 스케줄 등록까지 한 번에 진행합니다). Slack은 필요 없습니다.
 
 ```bash
 argos init
@@ -54,7 +53,7 @@ argos init
 특정 섹션만 다시 설정하고 싶다면:
 
 ```bash
-argos init --reconfigure slack       # infra / slack / interests / schedule
+argos init --reconfigure interests   # infra / interests / schedule / advanced
 ```
 
 위저드는 idempotent 하게 동작합니다 — 기존 `~/.config/argos/.env` / `~/.config/argos/config.toml` 값을
@@ -116,15 +115,6 @@ uv run argos add https://example.com/post
 uv run argos add https://a.test/1 https://a.test/2
 uv run argos add --url https://a.test/1 --url https://a.test/2
 ```
-
-Slack에서도 동일한 동작을 지원합니다:
-
-```
-/argos add https://example.com/post
-/argos add https://a.test/1 https://a.test/2
-```
-
-> Slack 앱 manifest에 `/argos` 슬래시 커맨드가 이미 등록되어 있다면 추가 설정 없이 동작합니다. 새로 만든다면 `Slash Commands → /argos` 에 Request URL을 등록하세요 (`add <URL>` 부분은 클라이언트가 자유 입력합니다).
 
 ### Brain 파이프라인만 단독 실행
 
@@ -217,90 +207,45 @@ who can reach `<tailnet-ip>`.
 The login gate still applies; run `uv run argos web token` once first so the
 token file exists (without it every request is refused).
 
-## Slack Bot
+## 아침 브리핑 (웹 푸시)
 
-Argos의 사용자 인터페이스는 Slack 봇입니다 (Socket Mode 기반, 인바운드 포트 불필요).
-DB에 쌓인 그날의 기술 신호를 Block Kit 카드로 발송하고, 사용자가 **Keep / Pass / Deep Dive** 버튼으로 자산을 관리합니다.
-
-### 1. Slack 앱 생성
-
-1. <https://api.slack.com/apps> 에서 **Create New App → From scratch** 로 새 앱을 만듭니다 (워크스페이스 선택).
-2. 좌측 메뉴 **Socket Mode** 진입 → 토글 **Enable Socket Mode** ON.
-   - 그 자리에서 발급되는 **App-Level Token** (`xapp-…`) 의 스코프에 `connections:write` 가 포함되어 있어야 합니다. → `SLACK_APP_TOKEN`.
-3. **OAuth & Permissions → Bot Token Scopes** 에 다음 스코프를 모두 추가합니다.
-
-   | Scope | 용도 |
-   | --- | --- |
-   | `chat:write` | 브리핑 메시지 발송 |
-   | `chat:write.public` | (선택) 봇 미초대 채널에도 발송 가능 |
-   | `commands` | (선택) 슬래시 커맨드 확장 시 |
-
-4. **Event Subscriptions** 진입 → **Enable Events** ON. Socket Mode이므로 Request URL은 비워둬도 됩니다. **Subscribe to bot events** 에서 `app_mention` 정도만 추가해도 무방합니다 (현재 코드는 인터랙티브 액션만 사용하므로 필수 아님).
-5. **Interactivity & Shortcuts** 진입 → **Interactivity** ON. Socket Mode에서는 Request URL을 입력하지 않아도 됩니다. `action_keep` / `action_pass` / `action_deep_dive` 버튼이 이 채널을 통해 전달됩니다.
-6. **Install App → Install to Workspace** 로 설치하고, 발급된 **Bot User OAuth Token** (`xoxb-…`) 을 복사합니다. → `SLACK_BOT_TOKEN`.
-7. 발송할 채널 ID를 확보합니다 (Slack 채널 우클릭 → **View channel details** → 하단의 `Cxxxxxxxxxx`). 비공개 채널이면 봇을 채널에 초대 (`/invite @argos`) 해야 합니다. → `SLACK_CHANNEL_ID`.
-
-### 2. 환경변수 설정
-
-`~/.config/argos/.env` 에 아래 세 값을 채웁니다 (`.env.example` 참고).
-
-```dotenv
-SLACK_BOT_TOKEN=xoxb-...
-SLACK_APP_TOKEN=xapp-...
-SLACK_CHANNEL_ID=C0123456789
-```
-
-### 3. 봇 실행 — Socket Mode 데몬
-
-별도의 웹서버 없이 한 줄로 켭니다.
+아침 브리핑은 웹앱 푸시로 옵니다. 웹앱의 설정 화면에서 기기마다 알림을 켜 두면, `argos brief`가
+지난번 이후 새로 묶인 사건을 구독한 기기 전부로 보냅니다. 알림을 누르면 피드가 열립니다.
 
 ```bash
-uv run argos slack
+uv run argos brief      # 구독한 기기로 오늘의 사건 푸시 (결과 한 줄이 brief.log에 남음)
 ```
 
-이 프로세스는 Slack 게이트웨이에 WebSocket을 유지하면서 Keep / Pass / Deep Dive 버튼 이벤트를 수신·처리합니다.
-**3초 ACK 룰**을 지키기 위해 Deep Dive 핸들러는 즉시 응답을 보낸 뒤 70B 분석은 백그라운드 태스크에서 수행합니다.
+> **Slack 지원은 종료됐습니다 (ARG-322).** `argos slack`, Slack 브리핑·주간 요약, 계승·유사 신호 알림은 더 이상 없습니다.
+> 예전에 쓰던 `~/.config/argos/.env`의 `SLACK_*` 토큰과 config.toml의 `[slack] channel_id`·`briefing.weekly_*`는 남아 있어도 무시되니 지우지 않아도 됩니다.
+> 업그레이드 후 `argos schedule install`을 한 번 실행하면 예전 주간 Slack 스케줄(`com.argos.brief-weekly`)이 내려가고, 아침 푸시 스케줄은 그대로 유지됩니다.
 
-### 4. 일일 브리핑 발송
-
-오늘 수집·분석된 항목을 Mainstream / Alpha 카테고리별 카드로 묶어 채널에 발송합니다.
-
-```bash
-# 기본 채널 (SLACK_CHANNEL_ID) 로 발송
-uv run argos brief
-
-# 다른 채널로 임시 발송
-uv run argos brief --channel C0987654321
-```
-
-당일 처리된 항목이 없으면 자동으로 발송을 건너뜁니다 (빈 메시지 방지).
-
-> **자동 스케줄링:** `argos init` 위저드가 macOS `launchd` 잡을 자동으로 등록합니다 (`com.argos.run`, `com.argos.brief`). 직접 관리하려면 `argos schedule` 서브커맨드를 쓰세요. 플리스트는 `~/Library/LaunchAgents/`에, 로그는 `~/Library/Logs/argos/{run,brief}.log`에 남습니다.
+> **자동 스케줄링:** `argos init` 위저드가 macOS `launchd` 잡을 자동으로 등록합니다 (`com.argos.run`, `com.argos.brief` 등). 직접 관리하려면 `argos schedule` 서브커맨드를 쓰세요. 플리스트는 `~/Library/LaunchAgents/`에, 로그는 `~/Library/Logs/argos/{run,brief}.log`에 남습니다.
 >
 > ```bash
-> uv run argos schedule install      # config.toml 기준으로 두 잡을 등록 + 부트스트랩
-> uv run argos schedule status       # 두 라벨의 로드 여부 확인
-> uv run argos schedule uninstall    # 두 잡을 모두 해제 (이미 없어도 에러 없음)
+> uv run argos schedule install      # config.toml 기준으로 잡을 등록 + 부트스트랩
+> uv run argos schedule status       # 라벨별 로드 여부 확인
+> uv run argos schedule uninstall    # 잡을 모두 해제 (이미 없어도 에러 없음)
 > ```
 >
 > 스케줄 시각은 `~/.config/argos/config.toml`의 `briefing.time` / `briefing.weekdays` / `run.time`로 조정합니다 (아래 `argos config` 참고).
 
-### 5. 일반적인 워크플로우
+### 일반적인 워크플로우
 
 ```bash
 # 1) 새 데이터 수집 + 분석 (Ollama 필요)
 uv run argos run
 
-# 2) 결과를 Slack 으로 발송
+# 2) 구독한 기기로 아침 브리핑 푸시
 uv run argos brief
 
-# 3) 봇 데몬을 띄워두면 Keep/Pass/Deep Dive 버튼이 동작
-uv run argos slack
+# 3) 웹앱에서 피드·사건·기술 페이지 보기, Keep/Pass, 심층 분석
+uv run argos web
 ```
 
 ## Configuration (`argos config`)
 
-런타임 설정은 `~/.config/argos/config.toml`에 저장됩니다 (위저드가 생성). 시크릿(Slack 토큰, DB 비밀번호 등)은 `~/.config/argos/.env`에 두고, 동작 옵션만 config.toml에서 관리합니다. CLI로 안전하게 읽고 쓸 수 있습니다.
+런타임 설정은 `~/.config/argos/config.toml`에 저장됩니다 (위저드가 생성). 시크릿(DB 비밀번호 등)은 `~/.config/argos/.env`에 두고, 동작 옵션만 config.toml에서 관리합니다. CLI로 안전하게 읽고 쓸 수 있습니다.
 
 ```bash
 uv run argos config path             # 사용 중인 config.toml 경로 출력
@@ -308,7 +253,7 @@ uv run argos config list             # 전체 키 출력 (시크릿은 마스킹
 uv run argos config get briefing.time
 uv run argos config set briefing.time 09:00
 uv run argos config set briefing.weekdays "mon,tue,wed,thu,fri"
-uv run argos config set briefing.limit_per_category 5
+uv run argos config set briefing.lookback_days 3
 ```
 
 종료 코드: `0` 성공 · `1` I/O 등 일반 오류 · `2` 알 수 없는 키 · `3` 검증 실패 · `4` 시크릿 거부(`.env`에서 직접 관리).
