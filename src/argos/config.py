@@ -158,9 +158,13 @@ class TriageConfig(BaseModel):
 
 
 class GenealogistConfig(BaseModel):
+    # ARG-323: article-to-article genealogy no longer runs in the pipeline.
+    # min_db_items now only gates the similar-article search in the embed stage.
     min_db_items: int = Field(default=50, ge=0)
+    # No longer read (ARG-323); kept so existing config files still load.
     trust_skip_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
-    # Model and context window for the genealogist node.
+    # Model and context window for the genealogist node. ``model`` is still
+    # used by pair_check and taxonomy_draft.
     # Defaults preserve the pre-ARG-91 behaviour (qwen3:32b, 3072 tokens).
     # Switch to qwen3:32b-q4_K_M + num_ctx=6144 once the benchmark in
     # docs/benchmarks/genealogist-quantized.md confirms acceptable quality.
