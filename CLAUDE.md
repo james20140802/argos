@@ -13,7 +13,7 @@ Argos is a local-first web app (PWA) that automatically tracks AI technology tre
 | -------------------- | -------------------------------------------------- | --------------------------------------------------------- |
 | 1 - Local Infra      | Docker PostgreSQL + pgvector, ORM, migrations      | pgvector/pgvector:pg16, SQLAlchemy 2.0 async, Alembic     |
 | 2 - Crawler          | Static (GitHub/HN/arXiv/RSS) + Dynamic (Playwright/SPA) fetchers | httpx, Playwright, readability-lxml               |
-| 3 - Processing Brain | Triage → Embed → Assign event → Save pipeline; event summary + per-type detail sections from every article body | Ollama (Qwen3-8B / 32B, gemma4:26b for event summaries), LangGraph, nomic-embed-text |
+| 3 - Processing Brain | Triage → Embed → Assign event → Save pipeline; event summary + per-type detail sections from every article body | Ollama (Qwen3-8B, gemma4:26b for event summaries), LangGraph, nomic-embed-text |
 | 4 - Slack Interface  | **Retired (ARG-322).** Morning briefing → web push (ARG-321), Deep Dive → web deep analysis (ARG-143) | — |
 | 5 - Web (PWA)        | Local FastAPI web layer for browsing the feed/portfolio from other devices | FastAPI, uvicorn, Jinja2, HTMX, Tailscale (HTTPS transport) |
 

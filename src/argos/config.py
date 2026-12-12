@@ -163,8 +163,9 @@ class GenealogistConfig(BaseModel):
     min_db_items: int = Field(default=50, ge=0)
     # No longer read (ARG-323); kept so existing config files still load.
     trust_skip_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
-    # Model and context window for the genealogist node. ``model`` is still
-    # used by pair_check and taxonomy_draft.
+    # Model and context window for the (now disconnected) genealogist node.
+    # pair_check and taxonomy_draft read ``model`` only to unload it before
+    # loading their own model.
     # Defaults preserve the pre-ARG-91 behaviour (qwen3:32b, 3072 tokens).
     # Switch to qwen3:32b-q4_K_M + num_ctx=6144 once the benchmark in
     # docs/benchmarks/genealogist-quantized.md confirms acceptable quality.

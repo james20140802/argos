@@ -25,9 +25,10 @@ async def _assign_then_save(
 ) -> BrainState:
     """``assign_event_node`` 뒤에 ``save_node``를 잇는다 — ARG-266.
 
-    ``save_node``를 부르는 단건·배치 경로 모두 이 헬퍼를 거친다. ``flush``는 그대로 ``save_node``에 넘긴다 — 배치 경로가
-    ``flush=False``로 불러 자체 savepoint 안에서 직접 flush하기 때문에, 여기서
-    누락하면 배치가 매 문서마다 조용히 flush를 두 번 하게 된다.
+    ``save_node``를 부르는 단건·배치 경로 모두 이 헬퍼를 거친다. ``flush``는
+    그대로 ``save_node``에 넘긴다 — 배치 경로가 ``flush=False``로 불러 자체
+    savepoint 안에서 직접 flush하기 때문에, 여기서 누락하면 배치가 매 문서마다
+    조용히 flush를 두 번 하게 된다.
 
     ``assign_event_node``는 계약상 이미 모든 예외를 삼키고
     ``event_assigned=False``로 돌아온다. 그래도 여기서 한 번 더 감싼다 —
