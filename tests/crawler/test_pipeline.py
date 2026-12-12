@@ -464,8 +464,10 @@ async def test_run_static_pipeline_tags_items_with_source(mocker) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_full_pipeline_counts_genealogy_skipped(mocker, patched_queue) -> None:
-    """summary.genealogy_skipped should equal cold-start skips; trust skips tracked separately (ARG-39, ARG-87)."""
+async def test_run_full_pipeline_counts_saved_regardless_of_genealogy_flags(
+    mocker, patched_queue
+) -> None:
+    """ARG-323: genealogy_skipped 꼬리표가 붙어도 신규 저장 집계는 그대로 센다."""
     crawl_items = [
         {"title": "t1", "source_url": "https://a.com", "raw_content": "a", "_source": "github_trending"},
         {"title": "t2", "source_url": "https://b.com", "raw_content": "b", "_source": "hackernews"},
@@ -477,7 +479,7 @@ async def test_run_full_pipeline_counts_genealogy_skipped(mocker, patched_queue)
          "genealogy_skipped": True, "genealogy_skip_reason": "cold_start"},
         {"is_valid": True, "saved": True, "source_url": "https://b.com", "raw_text": "",
          "extracted_info": None, "related_tech_ids": [], "succession_result": None,
-         "genealogy_skipped": True, "genealogy_skip_reason": "cold_start"},
+         "genealogy_skipped": True, "genealogy_skip_reason": "low_trust"},
         {"is_valid": True, "saved": True, "source_url": "https://c.com", "raw_text": "",
          "extracted_info": None, "related_tech_ids": [], "succession_result": None,
          "genealogy_skipped": False, "genealogy_skip_reason": None},
@@ -489,7 +491,9 @@ async def test_run_full_pipeline_counts_genealogy_skipped(mocker, patched_queue)
     )
 
     _, summary = await pipeline.run_full_pipeline(AsyncMock())
-    assert summary.genealogy_skipped == 2
+    assert summary.saved_new == 3
+    assert not hasattr(summary, "genealogy_skipped")
+    assert not hasattr(summary, "trust_skipped")
 
 
 # ---------------------------------------------------------------------------

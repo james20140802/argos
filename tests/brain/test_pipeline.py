@@ -1,7 +1,8 @@
 """Tests for argos.brain.pipeline (ARG-39, ARG-54, ARG-87).
 
-Single-URL run_brain_pipeline: 32B prewarm/genealogist skipped on cold start.
-Batch run_batch_brain_pipeline: trust-score gate, cold-start, preflight path.
+Single-URL run_brain_pipeline and batch run_batch_brain_pipeline: triage →
+embed → assign event → save. ARG-323: the article-to-article genealogy stage
+is gone, so no large-model call can happen in either path.
 We mock every node so the tests run without Docker or Ollama.
 """
 
@@ -54,98 +55,6 @@ def _triaged_state(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_run_brain_pipeline_skips_prewarm_and_genealogist_on_cold_start(
-    monkeypatch,
-):
-    triaged = _triaged_state()
-    cold = _triaged_state(genealogy_skipped=True, genealogy_skip_reason="cold_start")
-    saved = {**cold, "saved": True}
-
-    monkeypatch.setattr(
-        brain_pipeline, "triage_node", AsyncMock(return_value=triaged)
-    )
-    monkeypatch.setattr(
-        brain_pipeline, "embed_and_search_node", AsyncMock(return_value=cold)
-    )
-    genealogist_mock = AsyncMock()
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
-    save_mock = AsyncMock(return_value=saved)
-    monkeypatch.setattr(brain_pipeline, "save_node", save_mock)
-
-    prewarm_called = {"n": 0}
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            prewarm_called["n"] += 1
-
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    session = MagicMock()
-    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", session)
-
-    assert result["genealogy_skipped"] is True
-    assert result["saved"] is True
-    # Critical assertions for ARG-39:
-    genealogist_mock.assert_not_awaited()
-    assert prewarm_called["n"] == 0
-    save_mock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_run_brain_pipeline_runs_prewarm_and_genealogist_when_warm(
-    monkeypatch,
-):
-    triaged = _triaged_state()
-    warm = _triaged_state(related_tech_ids=["abc"])
-    succession = {**warm, "succession_result": {"relation_type": "Enhance"}}
-    saved = {**succession, "saved": True}
-
-    prewarm_started = {"n": 0}
-    prewarm_completed = {"n": 0}
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            prewarm_started["n"] += 1
-            # Yield control once so the genealogist coroutine can await us.
-            import asyncio as _asyncio
-            await _asyncio.sleep(0)
-            prewarm_completed["n"] += 1
-
-        async def unload(self, role):
-            pass
-
-    genealogist_calls = {"n": 0, "received_prewarm_task": None}
-
-    async def _fake_genealogist(state, *, prewarm_task=None):
-        genealogist_calls["n"] += 1
-        genealogist_calls["received_prewarm_task"] = prewarm_task
-        if prewarm_task is not None:
-            await prewarm_task
-        return succession
-
-    monkeypatch.setattr(
-        brain_pipeline, "triage_node", AsyncMock(return_value=triaged)
-    )
-    monkeypatch.setattr(
-        brain_pipeline, "embed_and_search_node", AsyncMock(return_value=warm)
-    )
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", _fake_genealogist)
-    save_mock = AsyncMock(return_value=saved)
-    monkeypatch.setattr(brain_pipeline, "save_node", save_mock)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    session = MagicMock()
-    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", session)
-
-    assert result["saved"] is True
-    assert genealogist_calls["n"] == 1
-    assert genealogist_calls["received_prewarm_task"] is not None
-    assert prewarm_started["n"] == 1
-    assert prewarm_completed["n"] == 1
-    save_mock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_run_brain_pipeline_returns_early_when_triage_fails(monkeypatch):
     rejected = _triaged_state(is_valid=False)
     monkeypatch.setattr(
@@ -153,22 +62,13 @@ async def test_run_brain_pipeline_returns_early_when_triage_fails(monkeypatch):
     )
     embed_mock = AsyncMock()
     monkeypatch.setattr(brain_pipeline, "embed_and_search_node", embed_mock)
-    genealogist_mock = AsyncMock()
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
     save_mock = AsyncMock()
     monkeypatch.setattr(brain_pipeline, "save_node", save_mock)
-
-    class _FakeClient:
-        async def prewarm(self, role):  # pragma: no cover - must not run
-            raise AssertionError("prewarm must not run when triage rejects")
-
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
 
     result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
 
     assert result["is_valid"] is False
     embed_mock.assert_not_awaited()
-    genealogist_mock.assert_not_awaited()
     save_mock.assert_not_awaited()
 
 
@@ -232,12 +132,8 @@ async def test_run_brain_pipeline_forwards_source_category_into_initial_state(
     monkeypatch.setattr(
         brain_pipeline, "embed_and_search_node", AsyncMock(return_value=cold)
     )
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
     monkeypatch.setattr(
         brain_pipeline, "save_node", AsyncMock(return_value=saved)
-    )
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock()
     )
 
     await brain_pipeline.run_brain_pipeline(
@@ -261,11 +157,7 @@ async def test_run_brain_pipeline_defaults_source_category_to_none(monkeypatch):
 
     monkeypatch.setattr(brain_pipeline, "triage_node", _fake_triage)
     monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock())
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
     monkeypatch.setattr(brain_pipeline, "save_node", AsyncMock())
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock()
-    )
 
     await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
 
@@ -310,39 +202,6 @@ async def test_batch_pipeline_empty_items():
 
 
 @pytest.mark.asyncio
-async def test_batch_pipeline_cold_start_skips_genealogy(monkeypatch):
-    """All items cold-start: genealogist must never run."""
-    cold = _batch_state(genealogy_skipped=True, genealogy_skip_reason="cold_start")
-    saved = {**cold, "saved": True}
-
-    monkeypatch.setattr(
-        brain_pipeline, "batch_triage_states", AsyncMock(return_value=[cold])
-    )
-    monkeypatch.setattr(
-        brain_pipeline,
-        "batch_embed_and_search_node",
-        AsyncMock(return_value=[cold]),
-    )
-    genealogist_mock = AsyncMock()
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
-    monkeypatch.setattr(brain_pipeline, "save_node", AsyncMock(return_value=saved))
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
-
-    session = MagicMock()
-    session.begin_nested = MagicMock(return_value=AsyncMock(
-        __aenter__=AsyncMock(return_value=None),
-        __aexit__=AsyncMock(return_value=False),
-    ))
-    session.flush = AsyncMock()
-
-    results = await brain_pipeline.run_batch_brain_pipeline([_item()], session)
-
-    assert len(results) == 1
-    assert results[0]["saved"] is True
-    genealogist_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_batch_pipeline_infra_error_row_not_marked_saved(monkeypatch):
     """An Ollama-infra-error row (triage_error set, is_valid=False) must skip
     the save path: save_node is never called and saved stays falsy, so the run
@@ -359,7 +218,6 @@ async def test_batch_pipeline_infra_error_row_not_marked_saved(monkeypatch):
     )
     save_spy = AsyncMock()
     monkeypatch.setattr(brain_pipeline, "save_node", save_spy)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
 
     session = MagicMock()
     session.begin_nested = MagicMock(return_value=AsyncMock(
@@ -376,93 +234,9 @@ async def test_batch_pipeline_infra_error_row_not_marked_saved(monkeypatch):
     save_spy.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_batch_pipeline_trust_gate_skips_genealogy(monkeypatch):
-    """Items below trust_skip_threshold skip genealogy with reason='low_trust'."""
-    low_trust = _batch_state(trust_score=0.2, related_tech_ids=["abc"])
-
-    monkeypatch.setattr(
-        brain_pipeline, "batch_triage_states", AsyncMock(return_value=[low_trust])
-    )
-    monkeypatch.setattr(
-        brain_pipeline,
-        "batch_embed_and_search_node",
-        AsyncMock(return_value=[low_trust]),
-    )
-    genealogist_mock = AsyncMock()
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
-    # save_node returns whatever state it receives, marked saved
-    async def _fake_save(state, *, session, flush=True):
-        return {**state, "saved": True}
-    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
-
-    session = MagicMock()
-    session.begin_nested = MagicMock(return_value=AsyncMock(
-        __aenter__=AsyncMock(return_value=None),
-        __aexit__=AsyncMock(return_value=False),
-    ))
-    session.flush = AsyncMock()
-
-    results = await brain_pipeline.run_batch_brain_pipeline([_item()], session)
-
-    assert results[0]["genealogy_skip_reason"] == "low_trust"
-    genealogist_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_batch_pipeline_runs_genealogy_for_high_trust(monkeypatch):
-    """Items above trust threshold with related_tech_ids reach the genealogist."""
-    high_trust = _batch_state(trust_score=0.8, related_tech_ids=["abc"])
-    genealogized = {**high_trust, "succession_result": {"relation_type": "Enhance"}}
-    saved = {**genealogized, "saved": True}
-
-    monkeypatch.setattr(
-        brain_pipeline, "batch_triage_states", AsyncMock(return_value=[high_trust])
-    )
-    monkeypatch.setattr(
-        brain_pipeline,
-        "batch_embed_and_search_node",
-        AsyncMock(return_value=[high_trust]),
-    )
-    genealogist_mock = AsyncMock(return_value=genealogized)
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
-    monkeypatch.setattr(brain_pipeline, "save_node", AsyncMock(return_value=saved))
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            pass
-        async def unload(self, role):
-            pass
-
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    session = MagicMock()
-    session.begin_nested = MagicMock(return_value=AsyncMock(
-        __aenter__=AsyncMock(return_value=None),
-        __aexit__=AsyncMock(return_value=False),
-    ))
-    session.flush = AsyncMock()
-
-    results = await brain_pipeline.run_batch_brain_pipeline([_item()], session)
-
-    assert results[0]["saved"] is True
-    genealogist_mock.assert_awaited_once()
-
-
 # ---------------------------------------------------------------------------
 # run_batch_brain_pipeline — batch flush (ARG-90)
 # ---------------------------------------------------------------------------
-
-
-def _fake_genealogist_client():
-    """Build a fake LLM client with async prewarm/unload so asyncio.create_task doesn't fail."""
-    class _FakeClient:
-        async def prewarm(self, role):
-            pass
-        async def unload(self, role):
-            pass
-    return _FakeClient()
 
 
 @pytest.mark.asyncio
@@ -471,7 +245,6 @@ async def test_batch_pipeline_flushes_once_per_item_inside_savepoint(monkeypatch
     so constraint violations are isolated per-item rather than aborting the whole batch."""
     n = 3
     items = [_item(f"https://example.com/{i}") for i in range(n)]
-    # Use cold-start states to skip the 32B genealogy branch entirely.
     states = [
         _batch_state(
             source_url=f"https://example.com/{i}",
@@ -490,12 +263,8 @@ async def test_batch_pipeline_flushes_once_per_item_inside_savepoint(monkeypatch
         "batch_embed_and_search_node",
         AsyncMock(return_value=states),
     )
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
     monkeypatch.setattr(
         brain_pipeline, "save_node", AsyncMock(side_effect=saved_states)
-    )
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: _fake_genealogist_client()
     )
 
     session = MagicMock()
@@ -516,7 +285,6 @@ async def test_batch_pipeline_flushes_once_per_item_inside_savepoint(monkeypatch
 async def test_batch_pipeline_save_node_called_with_flush_false(monkeypatch):
     """Each save_node call in the batch pipeline must pass flush=False."""
     items = [_item(f"https://example.com/{i}") for i in range(2)]
-    # Use cold-start states to skip the 32B genealogy branch.
     states = [
         _batch_state(
             source_url=f"https://example.com/{i}",
@@ -534,7 +302,6 @@ async def test_batch_pipeline_save_node_called_with_flush_false(monkeypatch):
         "batch_embed_and_search_node",
         AsyncMock(return_value=states),
     )
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
 
     captured_kwargs: list[dict] = []
 
@@ -543,9 +310,6 @@ async def test_batch_pipeline_save_node_called_with_flush_false(monkeypatch):
         return {**state, "saved": True}
 
     monkeypatch.setattr(brain_pipeline, "save_node", _capturing_save)
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: _fake_genealogist_client()
-    )
 
     session = MagicMock()
     session.begin_nested = MagicMock(return_value=AsyncMock(
@@ -608,11 +372,7 @@ async def test_run_brain_pipeline_forwards_published_at_into_initial_state(
 
     monkeypatch.setattr(brain_pipeline, "triage_node", _fake_triage)
     monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock())
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
     monkeypatch.setattr(brain_pipeline, "save_node", AsyncMock())
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock()
-    )
 
     await brain_pipeline.run_brain_pipeline(
         "x", "https://e.com", MagicMock(), published_at=pub
@@ -633,11 +393,7 @@ async def test_run_brain_pipeline_published_at_defaults_to_none(monkeypatch):
 
     monkeypatch.setattr(brain_pipeline, "triage_node", _fake_triage)
     monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock())
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock())
     monkeypatch.setattr(brain_pipeline, "save_node", AsyncMock())
-    monkeypatch.setattr(
-        brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock()
-    )
 
     await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
 
@@ -744,10 +500,6 @@ async def test_batch_pipeline_attaches_extracted_names_to_valid_states_only(
     extract_mock = MagicMock(return_value=extracted)
     monkeypatch.setattr(brain_pipeline, "extract_names", extract_mock)
 
-    genealogist_mock = AsyncMock()
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", genealogist_mock)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
-
     async def _fake_save(state, *, session, flush=True):
         return {**state, "saved": True}
 
@@ -797,11 +549,9 @@ async def test_batch_pipeline_attaches_extracted_names_to_valid_states_only(
 # ARG-266: assign_event_node wiring in front of every save_node call site
 # ---------------------------------------------------------------------------
 #
-# run_brain_pipeline calls save_node from three places (genealogy-skipped,
-# low-trust, normal) and run_batch_brain_pipeline calls it from a fourth
-# (Stage 4). All four now go through the module-private _assign_then_save
-# helper. These tests prove assign_event_node runs immediately before
-# save_node at each site, and that save_node receives the event_id it
+# run_brain_pipeline and run_batch_brain_pipeline both go through the
+# module-private _assign_then_save helper. These tests prove
+# assign_event_node runs immediately before save_node at each site, and that save_node receives the event_id it
 # produced — not that assign_event_node itself makes correct decisions
 # (that's tests/brain/test_assign_event.py's job).
 
@@ -835,165 +585,6 @@ async def test_run_brain_pipeline_cold_start_assigns_before_saving(monkeypatch):
     assert result["saved"] is True
 
 
-@pytest.mark.asyncio
-async def test_run_brain_pipeline_low_trust_assigns_before_saving(monkeypatch):
-    """Low-trust (genealogy-skip) path: assign runs, then save sees its event_id."""
-    triaged = _triaged_state(trust_score=0.1)
-    embedded = _triaged_state(trust_score=0.1)
-    event_id = uuid.uuid4()
-    call_order: list[str] = []
-
-    monkeypatch.setattr(brain_pipeline, "triage_node", AsyncMock(return_value=triaged))
-    monkeypatch.setattr(
-        brain_pipeline, "embed_and_search_node", AsyncMock(return_value=embedded)
-    )
-
-    async def _fake_assign(state, *, session):
-        call_order.append("assign")
-        assert state["genealogy_skip_reason"] == "low_trust"
-        return {**state, "event_id": event_id}
-
-    async def _fake_save(state, *, session, flush=True):
-        call_order.append("save")
-        assert state["event_id"] == event_id
-        return {**state, "saved": True}
-
-    monkeypatch.setattr(brain_pipeline, "assign_event_node", _fake_assign)
-    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-
-    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
-
-    assert call_order == ["assign", "save"]
-    assert result["genealogy_skip_reason"] == "low_trust"
-    assert result["saved"] is True
-
-
-@pytest.mark.asyncio
-async def test_run_brain_pipeline_normal_path_assigns_before_saving(monkeypatch):
-    """Normal (genealogist-ran) path: assign runs, then save sees its event_id."""
-    triaged = _triaged_state()
-    warm = _triaged_state(trust_score=0.9, related_tech_ids=["abc"])
-    succession = {**warm, "succession_result": {"relation_type": "Enhance"}}
-    event_id = uuid.uuid4()
-    call_order: list[str] = []
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            return None
-
-        async def unload(self, role):
-            call_order.append(f"unload:{role}")
-
-    monkeypatch.setattr(brain_pipeline, "triage_node", AsyncMock(return_value=triaged))
-    monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock(return_value=warm))
-
-    async def _fake_genealogist(state, *, prewarm_task=None):
-        return succession
-
-    async def _fake_assign(state, *, session):
-        call_order.append("assign")
-        assert state["succession_result"] == {"relation_type": "Enhance"}
-        return {**state, "event_id": event_id}
-
-    async def _fake_save(state, *, session, flush=True):
-        call_order.append("save")
-        assert state["event_id"] == event_id
-        return {**state, "saved": True}
-
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", _fake_genealogist)
-    monkeypatch.setattr(brain_pipeline, "assign_event_node", _fake_assign)
-    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
-
-    assert call_order == ["unload:large", "assign", "save"]
-    assert result["saved"] is True
-
-
-@pytest.mark.asyncio
-async def test_run_brain_pipeline_unloads_32b_before_naming_a_new_event(monkeypatch):
-    """계보 경로에서 32B를 내린 뒤에 명명(8B)이 일어나야 한다.
-
-    VRAM 예산이 한 번에 한 모델뿐인데 genealogist_node는 keep_alive="5m"으로
-    질의한다. 내리지 않으면 새 사건 명명이 Ollama OOM으로 죽고 사건이 무명으로
-    남는다 — 배치 경로가 계보 뒤에 unload("large")를 부르는 것과 같은 이유다.
-    """
-    triaged = _triaged_state()
-    warm = _triaged_state(trust_score=0.9, related_tech_ids=["abc"])
-    succession = {**warm, "succession_result": {"relation_type": "Enhance"}}
-    created_event_id = uuid.uuid4()
-    call_order: list[str] = []
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            return None
-
-        async def unload(self, role):
-            call_order.append(f"unload:{role}")
-
-    async def _fake_genealogist(state, *, prewarm_task=None):
-        call_order.append("genealogist")
-        return succession
-
-    async def _fake_save(state, *, session, flush=True):
-        return {**state, "saved": True, "created_event_id": created_event_id}
-
-    async def _fake_naming(session, event_id, docs):
-        call_order.append("naming")
-        return True
-
-    monkeypatch.setattr(brain_pipeline, "triage_node", AsyncMock(return_value=triaged))
-    monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock(return_value=warm))
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", _fake_genealogist)
-    monkeypatch.setattr(
-        brain_pipeline, "assign_event_node", AsyncMock(side_effect=lambda s, session: s)
-    )
-    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "apply_event_naming", _fake_naming)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    await brain_pipeline.run_brain_pipeline(
-        "x", "https://e.com", _begin_nested_session()
-    )
-
-    assert call_order == ["genealogist", "unload:large", "naming"]
-
-
-@pytest.mark.asyncio
-async def test_run_brain_pipeline_saves_even_when_the_32b_unload_fails(monkeypatch):
-    """내리기가 실패해도 저장은 진행된다 — 품질 기능이 저장을 막지 않는다."""
-    triaged = _triaged_state()
-    warm = _triaged_state(trust_score=0.9, related_tech_ids=["abc"])
-
-    class _FakeClient:
-        async def prewarm(self, role):
-            return None
-
-        async def unload(self, role):
-            raise RuntimeError("ollama is down")
-
-    async def _fake_genealogist(state, *, prewarm_task=None):
-        return warm
-
-    monkeypatch.setattr(brain_pipeline, "triage_node", AsyncMock(return_value=triaged))
-    monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock(return_value=warm))
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", _fake_genealogist)
-    monkeypatch.setattr(
-        brain_pipeline, "assign_event_node", AsyncMock(side_effect=lambda s, session: s)
-    )
-    monkeypatch.setattr(
-        brain_pipeline,
-        "save_node",
-        AsyncMock(side_effect=lambda s, session, flush=True: {**s, "saved": True}),
-    )
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
-
-    assert result["saved"] is True
-
-
 def _begin_nested_session() -> MagicMock:
     session = MagicMock()
     session.begin_nested = MagicMock(
@@ -1017,7 +608,6 @@ async def test_batch_pipeline_assigns_before_saving_each_item(monkeypatch):
     monkeypatch.setattr(
         brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=[state])
     )
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
 
     event_id = uuid.uuid4()
     call_order: list[str] = []
@@ -1054,7 +644,6 @@ async def test_batch_pipeline_forwards_flush_false_through_assignment(monkeypatc
     monkeypatch.setattr(
         brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=[state])
     )
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
     monkeypatch.setattr(
         brain_pipeline,
         "assign_event_node",
@@ -1098,7 +687,6 @@ async def test_batch_pipeline_saves_in_published_at_then_url_order(monkeypatch):
         "batch_embed_and_search_node",
         AsyncMock(return_value=[later, earlier]),
     )
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
     monkeypatch.setattr(
         brain_pipeline,
         "assign_event_node",
@@ -1333,7 +921,6 @@ async def test_batch_pipeline_unloads_the_summary_model_only_after_naming(
     monkeypatch.setattr(
         brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=[state])
     )
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
     monkeypatch.setattr(
         brain_pipeline,
         "assign_event_node",
@@ -1355,3 +942,189 @@ async def test_batch_pipeline_unloads_the_summary_model_only_after_naming(
     )
 
     assert event_summary_unloads == expected
+
+
+# ---------------------------------------------------------------------------
+# ARG-323: 기사-기사 계보 단계는 공용 파이프라인에서 떼어냈다
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def large_model_calls(monkeypatch):
+    """Ollama 큰 모델 호출(prewarm/query/unload)을 가장 낮은 층에서 기록한다.
+
+    계보 노드가 어떤 이름으로 다시 연결되더라도 여기서 잡힌다 — 이름을 직접
+    패치하는 것보다 단단한 보호선이다. 호출되면 안 되므로 기록만 하고 돌려준다.
+    """
+    from argos.brain import llm_client as llm_module
+    from argos.brain.nodes import genealogist as genealogist_module
+
+    calls: list[str] = []
+
+    async def _prewarm(self, *args, **kwargs):
+        calls.append("prewarm")
+
+    async def _query(self, *args, **kwargs):
+        calls.append("query")
+        return "{}"
+
+    async def _unload(self, *args, **kwargs):
+        calls.append("unload")
+
+    async def _boom(*args, **kwargs):
+        raise AssertionError("genealogist_node must not run (ARG-323)")
+
+    monkeypatch.setattr(llm_module.OllamaClient, "prewarm", _prewarm)
+    monkeypatch.setattr(llm_module.OllamaClient, "query", _query)
+    monkeypatch.setattr(llm_module.OllamaClient, "unload", _unload)
+    monkeypatch.setattr(genealogist_module, "genealogist_node", _boom)
+    return calls
+
+
+def _no_names(documents, titles=None):
+    return [[] for _ in documents]
+
+
+def _begin_nested_ok_session() -> MagicMock:
+    session = MagicMock()
+    session.begin_nested = MagicMock(
+        return_value=AsyncMock(
+            __aenter__=AsyncMock(return_value=None),
+            __aexit__=AsyncMock(return_value=False),
+        )
+    )
+    session.flush = AsyncMock()
+    return session
+
+
+@pytest.mark.asyncio
+async def test_run_brain_pipeline_never_runs_genealogy_for_high_trust_item(
+    monkeypatch, large_model_calls
+):
+    warm = _triaged_state(
+        trust_score=0.9,
+        related_tech_ids=["abc"],
+        extracted_info={"similar_items": [{"id": "abc", "title": "t"}]},
+    )
+    monkeypatch.setattr(brain_pipeline, "triage_node", AsyncMock(return_value=warm))
+    monkeypatch.setattr(brain_pipeline, "embed_and_search_node", AsyncMock(return_value=warm))
+    monkeypatch.setattr(brain_pipeline, "extract_names", _no_names)
+    monkeypatch.setattr(
+        brain_pipeline, "assign_event_node", AsyncMock(side_effect=lambda s, session: s)
+    )
+    monkeypatch.setattr(
+        brain_pipeline,
+        "save_node",
+        AsyncMock(side_effect=lambda s, session, flush=True: {**s, "saved": True}),
+    )
+
+    result = await brain_pipeline.run_brain_pipeline("x", "https://e.com", MagicMock())
+
+    assert large_model_calls == []
+    assert result["saved"] is True
+    assert result["succession_result"] is None
+
+
+@pytest.mark.asyncio
+async def test_batch_pipeline_never_runs_genealogy_for_high_trust_items(
+    monkeypatch, large_model_calls
+):
+    states = [
+        _batch_state(
+            source_url=f"https://example.com/{n}",
+            trust_score=0.9,
+            related_tech_ids=["abc"],
+        )
+        for n in range(2)
+    ]
+    monkeypatch.setattr(brain_pipeline, "batch_triage_states", AsyncMock(return_value=states))
+    monkeypatch.setattr(
+        brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=states)
+    )
+    monkeypatch.setattr(brain_pipeline, "extract_names", _no_names)
+    monkeypatch.setattr(
+        brain_pipeline, "assign_event_node", AsyncMock(side_effect=lambda s, session: s)
+    )
+    monkeypatch.setattr(
+        brain_pipeline,
+        "save_node",
+        AsyncMock(side_effect=lambda s, session, flush=True: {**s, "saved": True}),
+    )
+
+    results = await brain_pipeline.run_batch_brain_pipeline(
+        [_item(f"https://example.com/{n}") for n in range(2)], _begin_nested_ok_session()
+    )
+
+    assert large_model_calls == []
+    assert [r["saved"] for r in results] == [True, True]
+    assert all(r["succession_result"] is None for r in results)
+
+
+@pytest.mark.asyncio
+async def test_batch_pipeline_low_trust_item_saved_without_skip_tag(monkeypatch):
+    low = _batch_state(trust_score=0.1, related_tech_ids=["abc"])
+    monkeypatch.setattr(brain_pipeline, "batch_triage_states", AsyncMock(return_value=[low]))
+    monkeypatch.setattr(
+        brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=[low])
+    )
+    monkeypatch.setattr(brain_pipeline, "extract_names", _no_names)
+    monkeypatch.setattr(
+        brain_pipeline, "assign_event_node", AsyncMock(side_effect=lambda s, session: s)
+    )
+    seen: list[dict] = []
+
+    async def _fake_save(state, *, session, flush=True):
+        seen.append(state)
+        return {**state, "saved": True}
+
+    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
+
+    await brain_pipeline.run_batch_brain_pipeline([_item()], _begin_nested_ok_session())
+
+    assert seen[0]["trust_score"] == 0.1
+    assert seen[0]["genealogy_skipped"] is False
+    assert seen[0]["genealogy_skip_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_assignment_input_is_the_embed_output(monkeypatch):
+    embedded = _batch_state(
+        trust_score=0.4,
+        summary="요약",
+        extracted_info={"similar_items": []},
+        published_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(
+        brain_pipeline, "batch_triage_states", AsyncMock(return_value=[embedded])
+    )
+    monkeypatch.setattr(
+        brain_pipeline, "batch_embed_and_search_node", AsyncMock(return_value=[embedded])
+    )
+    monkeypatch.setattr(brain_pipeline, "extract_names", _no_names)
+    seen: list[dict] = []
+
+    async def _fake_assign(state, *, session):
+        seen.append(state)
+        return state
+
+    monkeypatch.setattr(brain_pipeline, "assign_event_node", _fake_assign)
+    monkeypatch.setattr(
+        brain_pipeline,
+        "save_node",
+        AsyncMock(side_effect=lambda s, session, flush=True: {**s, "saved": True}),
+    )
+
+    await brain_pipeline.run_batch_brain_pipeline([_item()], _begin_nested_ok_session())
+
+    for key in ("extracted_info", "trust_score", "summary", "published_at"):
+        assert seen[0][key] == embedded[key]
+
+
+def test_brain_pipeline_has_no_genealogy_wiring():
+    import inspect
+
+    assert not hasattr(brain_pipeline, "genealogist_node")
+    assert not hasattr(brain_pipeline, "get_genealogist_llm_client")
+    assert "on_genealogy_item_done" not in inspect.signature(
+        brain_pipeline.run_batch_brain_pipeline
+    ).parameters

@@ -1,7 +1,7 @@
 """Tests for ARG-99: on_item_done callback parameters on pipeline brain nodes.
 
 Verifies that `batch_triage_states`, `batch_embed_and_search_node`, and the
-genealogy loop inside `run_batch_brain_pipeline` accept an optional
+save loop inside `run_batch_brain_pipeline` accept an optional
 `on_item_done` callable and invoke it once per processed item.
 
 The callback interface is the prerequisite for the Rich progress bar wired in
@@ -202,63 +202,6 @@ async def test_batch_embed_no_valid_items_does_not_invoke_callback():
     assert calls["n"] == 0
 
 
-# ---------------------------------------------------------------------------
-# Genealogy loop in run_batch_brain_pipeline
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_genealogy_loop_invokes_callback_per_candidate(monkeypatch):
-    """The genealogy loop fires on_genealogy_item_done once per candidate."""
-    high_a = _state(trust_score=0.8, related_tech_ids=["a"], source_url="https://e.com/a")
-    high_b = _state(trust_score=0.8, related_tech_ids=["b"], source_url="https://e.com/b")
-
-    monkeypatch.setattr(
-        brain_pipeline,
-        "batch_triage_states",
-        AsyncMock(return_value=[high_a, high_b]),
-    )
-    monkeypatch.setattr(
-        brain_pipeline,
-        "batch_embed_and_search_node",
-        AsyncMock(return_value=[high_a, high_b]),
-    )
-
-    async def _fake_geno(state, *, prewarm_task=None):  # noqa: ARG001
-        return {**state, "succession_result": {"relation_type": "Enhance"}}
-
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", _fake_geno)
-
-    async def _fake_save(state, *, session, flush=True):  # noqa: ARG001
-        return {**state, "saved": True}
-
-    monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-
-    class _FakeClient:
-        async def prewarm(self, role):  # noqa: ARG002
-            return None
-
-        async def unload(self, role):  # noqa: ARG002
-            return None
-
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: _FakeClient())
-
-    session = MagicMock()
-    session.begin_nested = _nested_cm()
-    session.flush = AsyncMock()
-
-    calls = {"n": 0}
-
-    results = await brain_pipeline.run_batch_brain_pipeline(
-        [_item("https://e.com/a"), _item("https://e.com/b")],
-        session,
-        on_genealogy_item_done=lambda: calls.__setitem__("n", calls["n"] + 1),
-    )
-
-    assert len(results) == 2
-    assert calls["n"] == 2
-
-
 @pytest.mark.asyncio
 async def test_run_batch_brain_pipeline_forwards_triage_and_embed_callbacks(monkeypatch):
     """The pipeline forwards on_triage_item_done and on_embed_item_done."""
@@ -278,7 +221,6 @@ async def test_run_batch_brain_pipeline_forwards_triage_and_embed_callbacks(monk
     monkeypatch.setattr(brain_pipeline, "batch_triage_states", _fake_triage)
     monkeypatch.setattr(brain_pipeline, "batch_embed_and_search_node", _fake_embed)
     monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
 
     session = MagicMock()
     session.begin_nested = _nested_cm()
@@ -305,8 +247,6 @@ async def test_save_loop_invokes_callback_per_state(monkeypatch):
     The save loop already iterates every brain state — invalid ones skip the
     actual save_node call but still represent a slot in the bar.
     """
-    # Cold-start both items so the genealogy branch (and 32B prewarm) is
-    # short-circuited — keeps this focused on the save loop.
     high = _state(
         trust_score=0.8,
         related_tech_ids=[],
@@ -325,13 +265,11 @@ async def test_save_loop_invokes_callback_per_state(monkeypatch):
         "batch_embed_and_search_node",
         AsyncMock(return_value=[high, invalid]),
     )
-    monkeypatch.setattr(brain_pipeline, "genealogist_node", AsyncMock(return_value=high))
 
     async def _fake_save(state, *, session, flush=True):  # noqa: ARG001
         return {**state, "saved": True}
 
     monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
 
     session = MagicMock()
     session.begin_nested = _nested_cm()
@@ -368,7 +306,6 @@ async def test_run_batch_brain_pipeline_no_callbacks_default_none(monkeypatch):
     monkeypatch.setattr(brain_pipeline, "batch_triage_states", _fake_triage)
     monkeypatch.setattr(brain_pipeline, "batch_embed_and_search_node", _fake_embed)
     monkeypatch.setattr(brain_pipeline, "save_node", _fake_save)
-    monkeypatch.setattr(brain_pipeline, "get_genealogist_llm_client", lambda: MagicMock())
 
     session = MagicMock()
     session.begin_nested = _nested_cm()

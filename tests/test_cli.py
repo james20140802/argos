@@ -55,7 +55,6 @@ def _make_summary(**kwargs):
         "per_source": {"github_trending": 25, "hackernews": 20},
         "triage_pass": 12,
         "saved_new": 8,
-        "genealogy_skipped": 0,
         "duration_seconds": 83.0,
     }
     defaults.update(kwargs)
@@ -134,8 +133,12 @@ async def test_run_empty_crawl_shows_zero_counts(capsys) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_prints_genealogy_skipped_line_when_nonzero(capsys) -> None:
-    summary = _make_summary(genealogy_skipped=4)
+@pytest.mark.parametrize("is_tty", [False, True], ids=["non-tty", "tty"])
+async def test_run_summary_has_no_genealogy_or_trust_lines(
+    capsys, monkeypatch, is_tty
+) -> None:
+    """ARG-323: 기사 계보·신뢰도 스킵 줄은 요약에서 사라졌다 (TTY/비TTY 둘 다)."""
+    summary = _make_summary()
 
     mock_session = _make_run_session()
 
@@ -146,31 +149,17 @@ async def test_run_prints_genealogy_skipped_line_when_nonzero(capsys) -> None:
             new=AsyncMock(return_value=([], summary)),
         ),
     ):
+        import sys
+
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: is_tty)
         from argos.cli import _run
         await _run([])
 
     captured = capsys.readouterr().out
-    assert "족보 분석 스킵: 4개 (DB 부족)" in captured
-
-
-@pytest.mark.asyncio
-async def test_run_omits_genealogy_line_when_zero(capsys) -> None:
-    summary = _make_summary(genealogy_skipped=0)
-
-    mock_session = _make_run_session()
-
-    with (
-        patch("argos.cli.AsyncSessionLocal", return_value=mock_session),
-        patch(
-            "argos.cli.run_full_pipeline",
-            new=AsyncMock(return_value=([], summary)),
-        ),
-    ):
-        from argos.cli import _run
-        await _run([])
-
-    captured = capsys.readouterr().out
-    assert "족보 분석 스킵" not in captured
+    assert "족보" not in captured
+    assert "계보" not in captured
+    assert "신뢰도 낮음" not in captured
+    assert "신규 저장" in captured
 
 
 # ---------------------------------------------------------------------------

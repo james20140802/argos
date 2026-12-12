@@ -146,8 +146,8 @@ def test_tty_reporter_advance_is_reflected_in_completed_count():
 def test_tty_finish_stage_stops_indeterminate_task():
     """finish_stage on a stage started with total=None must stop the spinner.
 
-    Regression for PR #68 review: ``run_full_pipeline`` starts ``embed`` and
-    ``genealogy`` with ``total=None``. Previously ``finish_stage`` only
+    Regression for PR #68 review: ``run_full_pipeline`` starts ``embed`` with
+    ``total=None``. Previously ``finish_stage`` only
     updated completion when a total was known, so the indeterminate spinner
     kept running for the rest of the progress context.
     """
@@ -182,12 +182,12 @@ def test_tty_finish_stage_stops_indeterminate_task_with_no_advances():
     reporter = ProgressReporter(tty=True, console=console)
 
     with reporter:
-        reporter.start_stage("genealogy", total=None)
-        reporter.finish_stage("genealogy")
+        reporter.start_stage("embed", total=None)
+        reporter.finish_stage("embed")
 
         progress = reporter._progress
         assert progress is not None
-        task_id = reporter._tasks["genealogy"]
+        task_id = reporter._tasks["embed"]
         task = next(t for t in progress.tasks if t.id == task_id)
         assert task.finished is True
 
@@ -199,11 +199,11 @@ def test_tty_reporter_update_total_after_start():
     reporter = ProgressReporter(tty=True, console=console)
 
     with reporter:
-        reporter.start_stage("genealogy", total=None)
-        reporter.update_total("genealogy", 4)
+        reporter.start_stage("embed", total=None)
+        reporter.update_total("embed", 4)
         for _ in range(4):
-            reporter.advance("genealogy")
-        assert reporter.completed("genealogy") == 4
+            reporter.advance("embed")
+        assert reporter.completed("embed") == 4
 
 
 # ---------------------------------------------------------------------------
