@@ -20,7 +20,7 @@ cloud cost**.
 | -------------------- | -------------------------------------------------- | --------------------------------------------------------- |
 | 1 - Local Infra      | Docker PostgreSQL + pgvector, ORM, migrations      | pgvector/pgvector:pg16, SQLAlchemy 2.0 async, Alembic     |
 | 2 - Crawler          | Static (GitHub/HN/arXiv/RSS) + Dynamic (Playwright/SPA) fetchers | httpx, Playwright, readability-lxml               |
-| 3 - Processing Brain | Triage → Embed → Genealogist → Digest → Save pipeline | Ollama (Qwen3-8B / 14B / 32B), LangGraph, nomic-embed-text |
+| 3 - Processing Brain | Triage → Embed → Assign event → Save pipeline | Ollama (Qwen3-8B, gemma4:26b for event summaries), LangGraph, nomic-embed-text |
 | 4 - Slack Interface  | **Retired (ARG-322).** Morning briefing → web push, Deep Dive → web deep analysis | — |
 | 5 - Web (PWA)        | Local FastAPI web layer for browsing the feed/portfolio from other devices | FastAPI, uvicorn, Jinja2, HTMX, Tailscale (HTTPS transport) |
 
@@ -29,7 +29,7 @@ Model defaults are config-driven (`src/argos/config.py`, `OllamaConfig` /
 what's listed below, since they can change per-benchmark:
 
 - Triage: `qwen3:8b`
-- Genealogist / Deep Dive: `qwen3:32b`
+- Genealogist (`GenealogistConfig.model`, disconnected from the pipeline — ARG-323): `qwen3:32b`
 - Digest (longform, ARG-173): `qwen3:14b` (config-driven; may move to a benchmarked
   quantized MoE, see project memory)
 - Embeddings: `nomic-embed-text` (768-dim, matches `Vector(768)` in `tech_item.py`)
@@ -60,7 +60,7 @@ argos/
 │   │   └── crawl_queue.py      # Staging queue for crawled-but-unprocessed items
 │   ├── crawler/              # static_fetcher, dynamic_fetcher (Playwright), spa_fetcher,
 │   │                          # arxiv_fetcher, rss_fetcher, add_url, pipeline, _robots, _og_image
-│   ├── brain/                 # LangGraph pipeline: triage → embed → genealogist → digest → save
+│   ├── brain/                 # LangGraph pipeline: triage → embed → assign event → save
 │   │                          # (nodes/, ollama_client.py, llm_client.py, preflight.py)
 │   ├── web/                   # FastAPI app (app.py), templates/, static/, assets/, services/
 │   ├── init_wizard/           # `argos init` interactive bootstrap steps

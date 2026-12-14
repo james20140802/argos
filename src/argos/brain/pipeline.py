@@ -1,6 +1,4 @@
 from __future__ import annotations
-import asyncio
-import contextlib
 import logging
 from datetime import datetime, timezone
 from typing import Callable
@@ -12,11 +10,10 @@ from argos.brain.event_naming import EvidenceDoc, apply_event_naming
 from argos.brain.graph_state import BrainState
 from argos.brain.nodes.triage import triage_node, batch_triage_states
 from argos.brain.nodes.embed import embed_and_search_node, batch_embed_and_search_node
-from argos.brain.nodes.genealogist import genealogist_node
 from argos.brain.near_duplicate import simhash
 from argos.brain.nodes.assign_event import assign_event_node
 from argos.brain.nodes.save import save_node
-from argos.brain.llm_client import get_event_summary_llm_client, get_genealogist_llm_client
+from argos.brain.llm_client import get_event_summary_llm_client
 from argos.brain.titles import derive_title
 from argos.models.tech_item import CategoryType
 
@@ -28,10 +25,10 @@ async def _assign_then_save(
 ) -> BrainState:
     """``assign_event_node`` 뒤에 ``save_node``를 잇는다 — ARG-266.
 
-    ``save_node``를 부르는 세 자리(genealogy-skip, low-trust, 정상 경로) 모두
-    이 헬퍼를 거친다. ``flush``는 그대로 ``save_node``에 넘긴다 — 배치 경로가
-    ``flush=False``로 불러 자체 savepoint 안에서 직접 flush하기 때문에, 여기서
-    누락하면 배치가 매 문서마다 조용히 flush를 두 번 하게 된다.
+    ``save_node``를 부르는 단건·배치 경로 모두 이 헬퍼를 거친다. ``flush``는
+    그대로 ``save_node``에 넘긴다 — 배치 경로가 ``flush=False``로 불러 자체
+    savepoint 안에서 직접 flush하기 때문에, 여기서 누락하면 배치가 매 문서마다
+    조용히 flush를 두 번 하게 된다.
 
     ``assign_event_node``는 계약상 이미 모든 예외를 삼키고
     ``event_assigned=False``로 돌아온다. 그래도 여기서 한 번 더 감싼다 —
@@ -200,50 +197,11 @@ async def run_brain_pipeline(
     # ARG-308: 기사별 장문 요약(digest, ARG-173)은 더 만들지 않는다. 상세 내용은
     # 사건 단위로 기사 본문 전부를 근거로 짓는다(event_naming).
 
-    # Run embed_and_search first so we can decide whether to spend VRAM on the
-    # 32B prewarm. On cold start the genealogist branch is skipped and we never
-    # need to load the large model.
     embedded = await embed_and_search_node(triaged, session=session)
     embedded = _attach_extracted_names([embedded])[0]
-    if embedded.get("genealogy_skipped"):
-        return await _save_and_release(embedded, session)
-
-    trust_score = triaged.get("trust_score")
-    from argos.config import settings as _settings
-    threshold = _settings.user.genealogist.trust_skip_threshold
-    if trust_score is not None and trust_score < threshold:
-        skipped: BrainState = {
-            **embedded,
-            "genealogy_skipped": True,
-            "genealogy_skip_reason": "low_trust",
-        }
-        return await _save_and_release(skipped, session)
-
-    prewarm_task = asyncio.create_task(get_genealogist_llm_client().prewarm("large"))
-    try:
-        genealogized = await genealogist_node(embedded, prewarm_task=prewarm_task)
-    finally:
-        if not prewarm_task.done():
-            prewarm_task.cancel()
-        with contextlib.suppress(BaseException):
-            await prewarm_task
-
-    # ARG-273: 32B를 내리고 나서 저장·명명으로 넘어간다. _assign_then_save는 새
-    # 사건이 생기면 그 자리에서 8B로 이름을 짓는데(event_naming 모듈 docstring),
-    # VRAM 예산이 한 번에 한 모델뿐이라 32B가 얹힌 채로 8B를 부르면 명명이 OOM으로
-    # 죽고 사건이 무명으로 남는다. genealogist_node는 keep_alive="5m"으로 질의하니
-    # 놔두면 실제로 얹혀 있다. 배치 경로가 계보 작업을 끝내고 unload하는 자리와
-    # 같고, 단건 경로의 triage_node가 finally에서 내리는 관례와도
-    # 같다 — 계보 분기만 예외였다.
-    #
-    # 내리기 실패는 삼킨다: 명명이 OOM으로 실패해도 저장은 진행돼야 하므로
-    # (품질 기능은 저장을 막지 않는다) 여기서 예외를 올릴 이유가 없다.
-    try:
-        await get_genealogist_llm_client().unload("large")
-    except Exception:  # noqa: BLE001
-        pass
-
-    return await _save_and_release(genealogized, session)
+    # ARG-323: 기사-기사 계보(32B)는 공용 파이프라인에서 뗐다. 이미 저장된
+    # tech_succession 관계는 그대로 둔다.
+    return await _save_and_release(embedded, session)
 
 
 def _make_initial_state(item: dict) -> BrainState:
@@ -273,18 +231,18 @@ async def run_batch_brain_pipeline(
     *,
     on_triage_item_done: Callable[[], None] | None = None,
     on_embed_item_done: Callable[[], None] | None = None,
-    on_genealogy_item_done: Callable[[], None] | None = None,
     on_save_item_done: Callable[[], None] | None = None,
 ) -> list[BrainState]:
-    """Process N items through the brain pipeline with 3 model swaps total.
+    """Process N items through the brain pipeline.
 
     Stage order: batch triage (8B × 1 swap) → batch embed (/api/embed × 1 call)
-    → trust-score gate → batch genealogy (32B × 1 swap) → per-item save.
+    → per-item assign event + save. (ARG-323: the article-to-article genealogy
+    stage was retired; stored relations are kept.)
 
     The single-URL run_brain_pipeline is preserved for backwards compatibility
     and single-URL callers (e.g. tests).
 
-    The returned list is in **assignment order, not input order** — before Stage 4
+    The returned list is in **assignment order, not input order** — before the save stage
     the states are sorted by ``(published_at, source_url)`` so event assignment is
     deterministic (ARG-266). Match results by ``source_url``, never by index.
 
@@ -292,21 +250,17 @@ async def run_batch_brain_pipeline(
     ----------
     items, session:
         See module-level usage.
-    on_triage_item_done, on_embed_item_done,
-    on_genealogy_item_done, on_save_item_done:
+    on_triage_item_done, on_embed_item_done, on_save_item_done:
         Optional zero-arg callbacks for per-item progress reporting in each
         stage. ``on_triage_item_done`` / ``on_embed_item_done`` are forwarded
         to ``batch_triage_states`` / ``batch_embed_and_search_node``;
-        ``on_genealogy_item_done`` fires inside the genealogy loop once per
-        candidate; ``on_save_item_done`` fires once per state in the save
+        ``on_save_item_done`` fires once per state in the save
         loop (including invalid states that are skipped, so the bar reflects
         every queue slot). Default ``None`` preserves existing behavior —
         they are the UI-injection point used by the CLI to drive a Rich
         progress bar (ARG-92/ARG-101). Exceptions raised by callbacks are
         swallowed so a broken UI cannot abort the pipeline.
     """
-    from argos.config import settings as _settings
-
     if not items:
         return []
 
@@ -329,55 +283,6 @@ async def run_batch_brain_pipeline(
     # 모든 유효한 state에 다 있으므로 배치 전체를 한 번에 넘긴다.
     embedded_states = _attach_extracted_names(embedded_states)
 
-    # ── Stage 3: trust-score gate + batch genealogy (32B loaded once) ─────
-    threshold = _settings.user.genealogist.trust_skip_threshold
-    genealogy_candidates: list[int] = []
-    for i, s in enumerate(embedded_states):
-        if not s.get("is_valid"):
-            continue
-        if s.get("genealogy_skipped"):
-            continue
-        trust = s.get("trust_score")
-        if trust is not None and trust < threshold:
-            embedded_states[i] = {
-                **s,
-                "genealogy_skipped": True,
-                "genealogy_skip_reason": "low_trust",
-            }
-            continue
-        genealogy_candidates.append(i)
-
-    if genealogy_candidates:
-        prewarm_task = asyncio.create_task(get_genealogist_llm_client().prewarm("large"))
-        try:
-            passed_prewarm = False
-            for i in genealogy_candidates:
-                try:
-                    embedded_states[i] = await genealogist_node(
-                        embedded_states[i],
-                        prewarm_task=prewarm_task if not passed_prewarm else None,
-                    )
-                    passed_prewarm = True
-                finally:
-                    if on_genealogy_item_done is not None:
-                        try:
-                            on_genealogy_item_done()
-                        except Exception as exc:  # noqa: BLE001
-                            logger.debug(
-                                "run_batch_brain_pipeline on_genealogy_item_done raised: %r",
-                                exc,
-                            )
-        finally:
-            if not prewarm_task.done():
-                prewarm_task.cancel()
-            with contextlib.suppress(BaseException):
-                await prewarm_task
-        # Unload 32B after all genealogy work is done.
-        try:
-            await get_genealogist_llm_client().unload("large")
-        except Exception:
-            pass
-
     # ARG-266: 배정은 앞 문서가 만든 사건을 뒤 문서가 볼 수 있어야 하므로
     # 순서가 결과를 가른다. 크롤이 준 순서에 맡기면 같은 입력에 다른 배정이
     # 나온다 — (시각, URL) 오름차순으로 고정한다. id는 아직 없으므로 URL을
@@ -389,7 +294,7 @@ async def run_batch_brain_pipeline(
         )
     )
 
-    # ── Stage 4: per-item save (savepoint + flush per item) ──────────────────
+    # ── Stage 3: per-item save (savepoint + flush per item) ──────────────────
     #
     # Each item is saved inside a begin_nested() savepoint and flushed within
     # that savepoint.  Flushing inside the savepoint ensures that DB-deferred

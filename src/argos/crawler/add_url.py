@@ -9,7 +9,7 @@ Pipeline:
     3. robots.txt check via :func:`crawler._robots.is_robots_allowed`.
     4. Dedup against ``tech_items.source_url`` — duplicate -> early return.
     5. Fetch the URL body (static fetcher first, dynamic fallback for SPAs).
-    6. Run the existing brain pipeline (triage → embed → genealogist → save).
+    6. Run the existing brain pipeline (triage → embed → assign event → save).
     7. Translate brain state into an :class:`AddUrlResult`.
 
 The return value always carries the *attempted* URL plus a status enum that

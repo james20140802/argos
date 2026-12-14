@@ -89,10 +89,6 @@ def _print_run_summary(summary, elapsed: float, failed: bool = False) -> None:
                 )
             table.add_row("트리아지 통과", f"{summary.triage_pass}개")
             table.add_row("신규 저장", f"{summary.saved_new}개")
-            if summary.trust_skipped:
-                table.add_row("신뢰도 낮음 스킵", f"{summary.trust_skipped}개")
-            if summary.genealogy_skipped:
-                table.add_row("족보 분석 스킵", f"{summary.genealogy_skipped}개 (DB 부족)")
             table.add_row("소요 시간", _format_duration(elapsed))
 
             console.print()
@@ -117,10 +113,6 @@ def _print_run_summary(summary, elapsed: float, failed: bool = False) -> None:
         print(f"본문 보강: {summary.bodies_enriched}개 보강 / {summary.bodies_missing}개 본문 없음")
     print(f"트리아지 통과: {summary.triage_pass}개")
     print(f"신규 저장: {summary.saved_new}개")
-    if summary.trust_skipped:
-        print(f"신뢰도 낮음 스킵: {summary.trust_skipped}개")
-    if summary.genealogy_skipped:
-        print(f"족보 분석 스킵: {summary.genealogy_skipped}개 (DB 부족)")
     print(f"소요 시간: {_format_duration(elapsed)}")
 
 
@@ -2673,7 +2665,7 @@ def _build_add_parser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Fetch a URL and feed it through the same brain pipeline (triage →\n"
-            "embed → genealogist → save) used by the daily crawler.  Useful as an\n"
+            "embed → assign event → save) used by the daily crawler.  Useful as an\n"
             "escape hatch for items the automated crawler missed.\n\n"
             "Multiple URLs can be supplied positionally or via repeated --url.\n"
             "Each URL is validated (scheme/SSRF/robots) and deduplicated against\n"
@@ -3107,7 +3099,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #
 # | 명령 | 판정 | 근거 (파일:함수) |
 # |---|---|---|
-# | run | 대상 | cli._run -> brain pipeline (triage/genealogist/event naming LLM) |
+# | run | 대상 | cli._run -> brain pipeline (triage/event naming LLM) |
 # | add | 대상 | cli._add -> 같은 brain pipeline |
 # | correct-events | 대상; --dry-run은 짝 확인이 켜졌을 때만 | cli._cmd_correct_events -> recluster.recluster_period -> pair_check.check_ambiguous_pairs (LLM, config.pair_check_enabled·max_calls>0일 때). 반영 경로는 설정 토글과 무관하게 대상 |
 # | taxonomy assign | 대상 (--dry-run 포함) | taxonomy_cli._assign -> _make_plan: 계획을 LLM으로 만든 뒤에야 --dry-run 분기 |

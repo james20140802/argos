@@ -36,7 +36,6 @@ def _make_summary(**kwargs):
         "per_source": {},
         "triage_pass": 0,
         "saved_new": 0,
-        "genealogy_skipped": 0,
         "duration_seconds": 0.0,
     }
     defaults.update(kwargs)

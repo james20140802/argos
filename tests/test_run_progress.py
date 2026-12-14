@@ -28,7 +28,6 @@ def _make_summary(**kwargs):
         "per_source": {},
         "triage_pass": 0,
         "saved_new": 0,
-        "genealogy_skipped": 0,
         "duration_seconds": 0.0,
     }
     defaults.update(kwargs)
@@ -211,6 +210,9 @@ async def test_run_full_pipeline_drives_progress_stages(monkeypatch):
     assert "triage" in started
     # ARG-308: the per-article digest stage is gone — triage goes straight to embed.
     assert "digest" not in started
+    # ARG-323: 기사-기사 계보 단계도 없다 — triage/embed/save만 시작한다.
+    assert "genealogy" not in started
+    assert {"triage", "embed", "save"} <= set(started)
     assert started.index("triage") < started.index("embed")
     # Per spec, at least the triage / save stages must tick.
     advance_stages = {e[1] for e in events if e[0] == "advance"}

@@ -23,8 +23,8 @@ async def embed_and_search_node(state: BrainState, session: AsyncSession) -> Bra
     if not state["is_valid"]:
         return state
     try:
-        # Cold-start guard: count embedded items and short-circuit the 32B
-        # genealogist branch when the corpus is below the configured threshold.
+        # Cold-start guard: count embedded items and skip the similar-article
+        # search when the corpus is below the configured threshold.
         threshold = settings.user.genealogist.min_db_items
         count_stmt = text(
             "SELECT count(*) AS n FROM tech_items WHERE embedding IS NOT NULL"
@@ -33,7 +33,7 @@ async def embed_and_search_node(state: BrainState, session: AsyncSession) -> Bra
         embedded_count = int(count_result.scalar() or 0)
         if embedded_count < threshold:
             logger.info(
-                "DB items insufficient for genealogy (%d items, threshold=%d), skipping",
+                "DB items insufficient for similar-article search (%d items, threshold=%d), skipping",
                 embedded_count,
                 threshold,
             )
@@ -69,7 +69,7 @@ async def embed_and_search_node(state: BrainState, session: AsyncSession) -> Bra
         if not rows:
             logger.info(
                 "Top-%d similarity search returned no rows despite %d embedded items; "
-                "skipping genealogy",
+                "skipping similar-article search",
                 top_n,
                 embedded_count,
             )
@@ -234,7 +234,7 @@ async def batch_embed_and_search_node(
             state = states[idx]
             embedding = embeddings[pos]
             logger.info(
-                "DB items insufficient for genealogy (%d items, threshold=%d), skipping",
+                "DB items insufficient for similar-article search (%d items, threshold=%d), skipping",
                 embedded_count,
                 threshold,
             )

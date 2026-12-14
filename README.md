@@ -9,7 +9,7 @@ M1 Max 32GB에서 완전히 로컬로 동작하며 클라우드 비용이 없습
 Crawler (GitHub Trending / HN / Playwright)
     ↓
 Processing Brain (LangGraph)
-    Triage → Embed → Genealogist → Save
+    Triage → Embed → Assign event → Save
     ↓
 PostgreSQL + pgvector (Docker)
     ↓
@@ -105,7 +105,7 @@ uv run argos run -v
 
 ### 수동 URL 투입 — `argos add`
 
-크롤러가 자동으로 잡지 못한 URL을 직접 brain 파이프라인에 넣을 수 있습니다. 각 URL은 스킴 화이트리스트 / SSRF 가드 / robots.txt / 중복 검사를 거친 뒤 fetch → triage → embed → genealogist → save 단계를 통과합니다.
+크롤러가 자동으로 잡지 못한 URL을 직접 brain 파이프라인에 넣을 수 있습니다. 각 URL은 스킴 화이트리스트 / SSRF 가드 / robots.txt / 중복 검사를 거친 뒤 fetch → triage → embed → assign event → save 단계를 통과합니다.
 
 ```bash
 # 한 개
@@ -382,7 +382,7 @@ docker compose down
 
 ## Backup & Restore (`argos backup` / `argos restore`)
 
-`./pgdata`는 bind mount 한 장에 수개월치 크롤링·triage·embedding·genealogist 결과가 쌓입니다.
+`./pgdata`는 bind mount 한 장에 수개월치 크롤링·triage·embedding·사건 묶기 결과가 쌓입니다.
 디스크 고장, `docker compose down -v`, 잘못된 마이그레이션이면 그대로 영구 손실이므로
 정기적으로(또는 위험한 작업 전에) 덤프를 떠 두세요.
 

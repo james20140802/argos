@@ -38,7 +38,8 @@ model_deepdive = "qwen3:32b"
 backend = "ollama"
 
 [genealogist]
-# Minimum number of embedded tech_items required to run the 32B genealogist
-# branch. When the DB has fewer items (cold start), the brain pipeline skips
-# the genealogist step and the 32B prewarm to save VRAM and time.
+# Article-to-article genealogy no longer runs in the brain pipeline (ARG-323);
+# existing succession relations are kept. min_db_items now only gates the
+# similar-article search in the embed stage: with fewer embedded tech_items
+# (cold start) that search is skipped.
 min_db_items = 50

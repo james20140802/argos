@@ -11,7 +11,7 @@ Design notes
 * Stages are named strings (``"crawl"``, ``"triage"`` …). Unknown stage
   names are accepted by ``advance()`` to keep the contract forgiving for
   the CLI (which may be plumbed into more stages than the pipeline ever
-  triggers, e.g. ``genealogy`` on cold-start runs).
+  triggers).
 * TTY auto-detect uses ``sys.stdout.isatty()`` unless ``tty=`` is passed
   explicitly. Tests inject a ``rich.console.Console`` bound to a
   ``StringIO`` to deterministically exercise the Rich rendering path.
@@ -45,7 +45,6 @@ _STAGE_LABELS: dict[str, str] = {
     "preflight": "Preflight filter",
     "triage": "Triage (8B)",
     "embed": "Embedding",
-    "genealogy": "Genealogy (32B)",
     "save": "Saving",
 }
 
@@ -157,8 +156,8 @@ class ProgressReporter:
         """Increment a stage's completed count by ``step`` (default 1)."""
         if not self._active:
             return
-        # Tolerate ticks for stages that were never started (e.g. genealogy
-        # on cold-start runs). Track count but don't render anything.
+        # Tolerate ticks for stages that were never started (e.g. an
+        # optional stage a run skipped). Track count but don't render anything.
         self._completed[name] = self._completed.get(name, 0) + step
         if self._progress is not None:
             task_id = self._tasks.get(name)

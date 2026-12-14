@@ -44,8 +44,6 @@ class PipelineSummary:
     queue_selected: int = 0
     triage_pass: int = 0
     saved_new: int = 0
-    genealogy_skipped: int = 0
-    trust_skipped: int = 0
     preflight_filtered: int = 0
     duration_seconds: float = 0.0
     queue_remaining: int = 0
@@ -337,26 +335,21 @@ async def run_full_pipeline(
         )
 
     # ── Stage 5: brain pipeline ───────────────────────────────────────────
-    # The genealogy stage's total is only known after the trust-gate inside
-    # run_batch_brain_pipeline runs, so we start it indeterminate. Embed total
-    # equals the count of valid post-triage items, which we also can't know
-    # up front — Rich handles None gracefully as a spinner-only bar.
+    # Embed total equals the count of valid post-triage items, which we can't
+    # know up front — Rich handles None gracefully as a spinner-only bar.
     if progress is not None:
         _ps("triage", total=len(valid_items))
         _ps("embed")
-        _ps("genealogy")
         _ps("save", total=len(valid_items))
         results: list[BrainState] = await run_batch_brain_pipeline(
             valid_items,
             session,
             on_triage_item_done=progress.callback_for("triage"),
             on_embed_item_done=progress.callback_for("embed"),
-            on_genealogy_item_done=progress.callback_for("genealogy"),
             on_save_item_done=progress.callback_for("save"),
         )
         _pf("triage")
         _pf("embed")
-        _pf("genealogy")
         _pf("save")
     else:
         results = await run_batch_brain_pipeline(valid_items, session)
@@ -391,14 +384,6 @@ async def run_full_pipeline(
     duration = time.monotonic() - start
     triage_pass = sum(1 for s in results if s.get("is_valid", False))
     saved_new = sum(1 for s in results if s.get("saved", False))
-    genealogy_skipped = sum(
-        1 for s in results
-        if s.get("genealogy_skipped") and s.get("genealogy_skip_reason") != "low_trust"
-    )
-    trust_skipped = sum(
-        1 for s in results
-        if s.get("genealogy_skip_reason") == "low_trust"
-    )
 
     summary = PipelineSummary(
         crawled_total=queued_total,
@@ -406,8 +391,6 @@ async def run_full_pipeline(
         queue_selected=len(queue_rows),
         triage_pass=triage_pass,
         saved_new=saved_new,
-        genealogy_skipped=genealogy_skipped,
-        trust_skipped=trust_skipped,
         preflight_filtered=preflight_filtered,
         duration_seconds=duration,
         queue_remaining=queue_remaining,
