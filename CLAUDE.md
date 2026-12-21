@@ -63,6 +63,10 @@ argos/
   (브리핑 발송 회차, 전부 실패한 회차도 devices_ok=0으로 기록, ARG-321). 한 기기라도 받은 회차의 event_ids는 다음 회차에서 제외 — 시각 워터마크가 아니라 id로 거른다(늦게 커밋된 사건 보존)
 - **event_deep_analyses** — id(UUID PK), event_id(FK→tech_events, CASCADE, unique), 최근 성공 결과: sections(JSONB `[{heading, body}]`), analyzed_at, doc_count, doc_ids(UUID[]), model /
   지금 진행 상태: status(Waiting|Running|Failed, NULL=없음), requested_at, started_at, failure_reason (ARG-333). 결과 칸과 진행 칸은 서로 독립으로 비운다 — 다시 분석이 실패해도 직전 결과는 남는다
+- **event_relations** — id(UUID PK), from_event_id(FK→tech_events, CASCADE; 시간상 이른 사건), to_event_id(FK→tech_events, CASCADE; 늦은 사건),
+  verdict(Follows|NotFollows), reasoning(근거 문장, NULL 허용), model, prompt_version, input_sha(두 사건 소속 문서 목록 해시) (ARG-340, 상위 ARG-247).
+  (from, to) 쌍당 한 행(UNIQUE), from≠to(CHECK). 부정 판정도 남겨 다시 묻지 않는다 — model·prompt_version·input_sha 중 하나라도 바뀌면 다시 묻고 그 행을 바꿔 쓴다(이력 없음).
+  항상 이른 쪽 → 늦은 쪽으로만 저장해 순환을 막는다(DB 제약 아님, 쓰는 쪽 책임). 화면은 Follows만 읽는다. `TechEvent`에는 relationship을 달지 않는다
 - **crawl_queue** — staging table for freshly crawled items not yet processed by the brain
   pipeline (daily-limit throttle, ARG-93)
 - **role_branches** — id(UUID PK), parent_id(FK→role_branches, CASCADE, NULL=위 갈래), name(unique), description, position, confirmed_at
