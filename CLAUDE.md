@@ -119,6 +119,7 @@ uv run argos analyze-event EVENT_ID                # 사건 하나의 심층 분
 uv run argos backfill-entities [--dry-run] [--yes] [--sample N]  # Rewrite stored entity names for existing articles (preview → confirm → write)
 uv run argos alias-names [--dry-run] [--yes] [--sample N] [--show NAME]  # Merge different names of one technology into an alias layer (preview → confirm → write; stored names untouched)
 uv run argos correct-events [--from] [--to] [--dry-run]  # Apply event merge/split corrections for a period (--dry-run: read-only preview)
+uv run argos relation-candidates [--examples N]   # 이어진 사건 후보 수·유사도 분포 읽기 전용 보고 (모델·DB 쓰기 없음; 구간은 잠정값)
 uv run argos config {path,get,set,list,migrate-env}  # Read/update ~/.config/argos/config.toml
 uv run argos taxonomy draft [--seed] [--keep-top] [--limit] [--file]  # 역할 갈래 초안 → 파일(DB 미기록). --seed는 LLM 없음
 uv run argos taxonomy {rename,merge,split,delete} ...  # 초안 파일 위 편집 (이름·합치기·나누기·지우기)

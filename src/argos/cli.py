@@ -2223,6 +2223,54 @@ def _build_recluster_events_parser(sub, common) -> None:
     _add_period_arguments(rc_p)
 
 
+def _build_relation_candidates_parser(sub, common) -> None:
+    rel_p = sub.add_parser(
+        "relation-candidates",
+        help="Report follow-up event candidate pairs (read-only)",
+        parents=[common],
+        description=(
+            "Count event pairs that share a name and are clearly ordered in time, "
+            "and show how their similarity is distributed, so the similarity band "
+            "can be chosen. Read-only: no model calls, no database writes."
+        ),
+    )
+    rel_p.add_argument(
+        "--examples",
+        type=_non_negative_int,
+        default=3,
+        metavar="N",
+        help="Title examples per similarity bucket (default: 3)",
+    )
+
+
+# 테스트가 갈아 끼울 수 있도록 모듈 속성으로 둔다.
+async def _load_relation_features_for_cli(session):
+    from argos.brain.event_relation_store import load_event_features
+
+    return await load_event_features(session)
+
+
+def _cmd_relation_candidates(args: argparse.Namespace) -> int:
+    from sqlalchemy import text
+
+    from argos.brain.event_relation_report import build_report, format_report
+
+    async def _run_once() -> int:
+        async with AsyncSessionLocal() as session:
+            # 읽기 전용을 DB가 강제하게 한다 — 트랜잭션의 첫 문장이어야 한다.
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            events = await _load_relation_features_for_cli(session)
+        report = build_report(
+            events,
+            settings.user.event_detection,
+            examples_per_bucket=args.examples,
+        )
+        print(format_report(report))
+        return 0
+
+    return asyncio.run(_run_once())
+
+
 # 테스트가 갈아 끼울 수 있도록 모듈 속성으로 둔다 — CLI 리포트만 따로 보려면
 # DB가 필요한 이 경로를 끊을 수 있어야 한다.
 async def _recluster_period_for_cli(
@@ -3077,6 +3125,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _build_backfill_events_parser(sub, common)
     _build_recluster_events_parser(sub, common)
     _build_correct_events_parser(sub, common)
+    _build_relation_candidates_parser(sub, common)
     _build_backup_parser(sub)
     taxonomy_cli.register(sub, common)
     _build_restore_parser(sub)
@@ -3113,6 +3162,7 @@ def _build_parser() -> argparse.ArgumentParser:
 # | alias-names | 비대상 | cli._alias_names -> alias_store.plan_aliases/apply_aliases: 이름 규칙·SQL뿐 |
 # | backfill-entities | 비대상 | cli._backfill_entities -> entity_refill.plan_refill: 규칙·spaCy 추출뿐 |
 # | search, slack(종료 안내), web, brief(웹 푸시·--weekly 종료 안내), portfolio, stats, config, doctor, init, schedule, status, backup, restore, backfill-images, body-stats, refetch-bodies, backfill-digests, taxonomy show/export/rename/merge/split/delete/apply/why | 비대상 | 글 생성 모델 호출 없음(임베딩·SQL·파일·네트워크 수집) |
+# | relation-candidates | 비대상 | cli._cmd_relation_candidates -> event_relation_store/report: 모델 없음(SELECT·순수 계산) |
 def _pair_check_may_call_llm(args: argparse.Namespace) -> bool:
     """recluster 계열 호출이 애매한 짝 확인(LLM)을 한 번이라도 부를 수 있는가."""
     config = settings.user.event_detection
@@ -3326,6 +3376,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
         return _cmd_correct_events(args)
+    if args.command == "relation-candidates":
+        rc = _apply_config_override(args)
+        if rc is not None:
+            return rc
+        return _cmd_relation_candidates(args)
     if args.command == "taxonomy":
         rc = _apply_config_override(args)
         if rc is not None:
