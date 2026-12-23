@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from argos.brain.event_scoring import cosine_similarity
 from argos.brain.event_relation_candidates import (
     EventFeatures,
     centroid,
@@ -141,3 +142,20 @@ def test_similarity_has_no_time_term():
     near = _pairs([_event(1, 0), _event(2, 2, vector=(1.0, 1.0))])
     far = _pairs([_event(1, 0), _event(2, 80, vector=(1.0, 1.0))])
     assert near[0].similarity == far[0].similarity
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ((1.0, 2.0, 3.0), (3.0, 2.0, 1.0)),
+        ((0.3, -0.7, 0.2), (0.3, -0.7, 0.2)),
+        ((1.0, 0.0), (-1.0, 0.0)),  # 음수 코사인은 0으로 자른다
+        ((0.0, 0.0), (1.0, 0.0)),  # 영벡터
+        ((1.0, 0.0), (1.0, 0.0, 0.0)),  # 차원 불일치
+        ((5.0, 1e-3), (4.0, 7.0)),  # 정규화되지 않은 중심
+    ],
+)
+def test_pair_similarity_matches_cosine_similarity(left, right):
+    (pair,) = _pairs([_event(1, 0, vector=left), _event(2, 5, vector=right)])
+    assert pair.similarity == pytest.approx(cosine_similarity(left, right), abs=1e-9)
+    assert 0.0 <= pair.similarity <= 1.0

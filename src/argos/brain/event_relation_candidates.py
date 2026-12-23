@@ -13,9 +13,8 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from operator import mul
 from typing import Iterable, Sequence
-
-from argos.brain.event_scoring import cosine_similarity
 
 
 @dataclass(frozen=True)
@@ -54,6 +53,22 @@ def centroid(
     return tuple(sum(column) / len(units) for column in zip(*units))
 
 
+def _unit(vector: tuple[float, ...]) -> tuple[float, ...] | None:
+    norm = sum(value * value for value in vector) ** 0.5
+    if norm == 0.0:
+        return None
+    return tuple(value / norm for value in vector)
+
+
+def _unit_similarity(
+    left: tuple[float, ...] | None, right: tuple[float, ...] | None
+) -> float:
+    """단위 벡터끼리의 내적. ``event_scoring.cosine_similarity``와 같은 값·같은 자르기."""
+    if left is None or right is None or len(left) != len(right):
+        return 0.0
+    return max(0.0, min(1.0, sum(map(mul, left, right))))
+
+
 def eligible_pairs(
     events: Sequence[EventFeatures], *, min_gap_days: float, lookback_days: float
 ) -> list[RelationPair]:
@@ -67,6 +82,9 @@ def eligible_pairs(
         (event for event in events if event.names and event.centroid),
         key=lambda event: (event.occurred_at, event.event_id),
     )
+
+    # 쌍마다 노름을 다시 구하지 않도록 중심은 사건당 한 번만 정규화한다.
+    units = [_unit(event.centroid) for event in ordered]
 
     # 이름 → 사건 역색인. 전 조합을 돌지 않고 이름이 겹치는 쌍만 만든다.
     by_name: dict[str, list[int]] = {}
@@ -85,7 +103,9 @@ def eligible_pairs(
                 RelationPair(
                     earlier=earlier,
                     later=later,
-                    similarity=cosine_similarity(earlier.centroid, later.centroid),
+                    similarity=_unit_similarity(
+                        units[earlier_index], units[later_index]
+                    ),
                     shared_names=earlier.names & later.names,
                 )
             )
