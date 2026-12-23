@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # RSS feed defaults — 5 AI-company mainstream blogs + 2 Reddit subs (Alpha)
@@ -482,6 +482,25 @@ class EventDetectionConfig(BaseModel):
     pair_check_max_calls: int = Field(default=300, ge=0)
     # 판단 캐시(JSONL) 경로. 비우면 ${XDG_STATE_HOME:-~/.local/state}/argos/pair_checks.jsonl.
     pair_check_cache_path: str = ""
+
+    # ARG-341: 이어진 사건 후보 — 사건 중심 임베딩끼리의 코사인 구간과 시간 창.
+    # 구간 두 값은 **잠정값** — 운영에서 `argos relation-candidates`를 돌려 정한다
+    # (ARG-341). `join_threshold`와 척도가 다르다(네 항 가중 평균이 아니라 순수
+    # 코사인이다) — 서로 비교하지 않는다.
+    relation_similarity_min: float = Field(default=0.45, ge=0.0, le=1.0)
+    relation_similarity_max: float = Field(default=0.80, ge=0.0, le=1.0)
+    # 늦은 사건 기준으로 이 일수보다 오래된 사건은 후보가 아니다.
+    relation_lookback_days: float = Field(default=90.0, gt=0.0)
+    # 두 사건 시각 차이가 이 일수 미만이면 시간 순서가 분명하지 않다고 본다.
+    relation_min_gap_days: float = Field(default=1.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _relation_band_is_ordered(self) -> "EventDetectionConfig":
+        if self.relation_similarity_min > self.relation_similarity_max:
+            raise ValueError(
+                "relation_similarity_min은 relation_similarity_max보다 클 수 없다"
+            )
+        return self
 
     @property
     def effective_leiden_resolution(self) -> float:
