@@ -172,3 +172,60 @@ async def test_loader_skips_alias_join_when_table_missing(alias_table):
 
 async def test_loader_returns_empty_list_on_empty_db(alias_table):
     assert await load_event_features(_FakeSession()) == []
+
+
+# --- 별칭을 합산한 흔한 이름 ------------------------------------------------
+
+
+class _CorpusSession(_FakeSession):
+    """쿼리 모양을 보고 행을 돌려준다.
+
+    이름 있는 문서 100건. ``open ai``와 ``openai``는 저장 키로는 3건씩(3%)이라
+    기본 문턱 5% 아래지만, 대표 ``openai``로 합치면 6건(6%)이다.
+    """
+
+    async def execute(self, statement, *args, **kwargs):
+        self.statements.append(statement)
+        sql = _sql(statement)
+        if "tech_events.title" in sql:
+            return _Result(EVENTS)
+        if "tech_items.embedding" in sql:
+            return _Result(EMBEDDINGS)
+        if "GROUP BY" in sql:
+            if "entity_aliases" in sql:
+                return _Result([("openai", 6)])
+            return _Result([("open ai", 3), ("openai", 3)])
+        return _Result([(A, "open ai", "openai"), (B, "openai", "openai")])
+
+    async def scalar(self, statement, *args, **kwargs):
+        self.statements.append(statement)
+        return 100
+
+
+async def test_spellings_common_only_together_are_not_a_shared_name(alias_table):
+    features = await load_event_features(_CorpusSession())
+    assert [f.names for f in features] == [frozenset(), frozenset()]
+    assert _pairs(features) == []
+
+
+async def test_folded_count_query_counts_distinct_documents_per_canonical(
+    alias_table,
+):
+    session = _FakeSession()
+    await load_event_features(session)
+    (folded,) = [
+        sql
+        for sql in map(_sql, session.statements)
+        if "GROUP BY" in sql and "entity_aliases" in sql
+    ]
+    assert "count(distinct(document_entities.tech_item_id))" in folded
+    assert "coalesce(entity_aliases.canonical_entity_id" in folded
+    assert "event_documents" not in folded  # 코퍼스 전체에서 센다
+
+
+async def test_missing_alias_table_runs_no_folded_count(alias_table):
+    alias_table(False)
+    session = _FakeSession()
+    await load_event_features(session)
+    grouped = [s for s in map(_sql, session.statements) if "GROUP BY" in s]
+    assert len(grouped) == 1  # common_name_keys의 것 하나뿐

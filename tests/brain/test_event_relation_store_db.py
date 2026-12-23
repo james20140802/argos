@@ -111,26 +111,34 @@ async def _seed(session) -> list[uuid.UUID]:
     return event_ids
 
 
-async def _row_counts(session) -> list[int]:
+async def _row_counts(session, event_ids) -> list[int]:
+    """이 테스트가 심은 행만 센다 — 다른 writer가 있어도 흔들리지 않는다."""
+    item_ids = select(TechItem.id).where(TechItem.source_url.like(f"{_URL_PREFIX}%"))
     return [
-        await session.scalar(select(func.count()).select_from(model))
-        for model in (TechEvent, EventDocument, DocumentEntity)
+        await session.scalar(select(func.count()).select_from(model).where(condition))
+        for model, condition in (
+            (TechEvent, TechEvent.id.in_(event_ids)),
+            (EventDocument, EventDocument.event_id.in_(event_ids)),
+            (DocumentEntity, DocumentEntity.tech_item_id.in_(item_ids)),
+        )
     ]
 
 
 async def test_loader_skips_tombstones_folds_aliases_and_writes_nothing(session_factory):
     async with session_factory() as session:
-        first, second, tombstone = await _seed(session)
+        event_ids = await _seed(session)
+    first, second, tombstone = event_ids
 
     async with session_factory() as session:
-        before = await _row_counts(session)
+        before = await _row_counts(session, event_ids)
+    assert before == [3, 3, 3]
 
     async with session_factory() as session:
         await session.execute(text("SET TRANSACTION READ ONLY"))
         features = {f.event_id: f for f in await load_event_features(session)}
 
     async with session_factory() as session:
-        assert await _row_counts(session) == before
+        assert await _row_counts(session, event_ids) == before
 
     assert tombstone not in features
     assert features[first].names == frozenset({_CANON})
@@ -140,3 +148,76 @@ async def test_loader_skips_tombstones_folds_aliases_and_writes_nothing(session_
         [features[first], features[second]], min_gap_days=1.0, lookback_days=90.0
     )
     assert pair.shared_names == frozenset({_CANON})
+
+
+async def test_common_name_is_judged_by_documents_folded_over_spellings(
+    session_factory, monkeypatch
+):
+    """``split``은 표기별 1건·합쳐 2건, ``both``는 한 문서에 두 표기(합쳐 1건).
+
+    문턱을 사실상 0으로 낮춰 "두 문서 이상이면 흔함"으로 만든다 — 공유 테스트 DB의
+    다른 행 수와 무관하게 결과가 정해진다.
+    """
+    config = settings.user.event_detection
+    monkeypatch.setattr(config, "entity_common_doc_ratio", 1e-9)
+    monkeypatch.setattr(config, "entity_common_min_documents", 1)
+
+    async with session_factory() as session:
+        entities = {
+            key: Entity(id=uuid.uuid4(), name=key, normalized_key=key)
+            for key in (
+                "zzarg341split",
+                "zzarg341 split",
+                "zzarg341both",
+                "zzarg341 both",
+            )
+        }
+        session.add_all(entities.values())
+        await session.flush()
+        for stem in ("split", "both"):
+            session.add(
+                EntityAlias(
+                    alias_entity_id=entities[f"zzarg341 {stem}"].id,
+                    canonical_entity_id=entities[f"zzarg341{stem}"].id,
+                    rule=AliasRule.MANUAL,
+                    evidence={},
+                )
+            )
+
+        documents = (
+            ["zzarg341split"],
+            ["zzarg341 split"],
+            ["zzarg341both", "zzarg341 both"],
+        )
+        event_ids = []
+        for i, keys in enumerate(documents):
+            item = TechItem(
+                id=uuid.uuid4(),
+                title=f"ARG-341 relation folded {i}",
+                source_url=f"{_URL_PREFIX}folded-{i}",
+                raw_content="body",
+                category=CategoryType.ALPHA,
+            )
+            event = TechEvent(
+                id=uuid.uuid4(),
+                title=f"ARG-341 relation folded event {i}",
+                occurred_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            )
+            session.add_all([item, event])
+            await session.flush()
+            session.add(EventDocument(event_id=event.id, tech_item_id=item.id))
+            for key in keys:
+                session.add(
+                    DocumentEntity(tech_item_id=item.id, entity_id=entities[key].id)
+                )
+            event_ids.append(event.id)
+        await session.commit()
+
+    async with session_factory() as session:
+        features = {f.event_id: f for f in await load_event_features(session)}
+
+    assert [features[event_id].names for event_id in event_ids] == [
+        frozenset(),
+        frozenset(),
+        frozenset({"zzarg341both"}),
+    ]
