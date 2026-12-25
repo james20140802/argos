@@ -182,12 +182,13 @@ async def test_tombstone_or_wrong_order_is_not_saved(session_factory):
 
 
 async def test_load_event_texts_skips_unnamed_and_merged(session_factory):
-    ids = await _seed(session_factory, 4)
-    named, blank, untitled, merged = ids
+    ids = await _seed(session_factory, 5)
+    named, blank, untitled, merged, stale = ids
     async with session_factory() as session:
         (await session.get(TechEvent, blank)).summary = "  "
         (await session.get(TechEvent, untitled)).title = None
         (await session.get(TechEvent, merged)).merged_into_id = named
+        (await session.get(TechEvent, stale)).naming_stale = True
         await session.commit()
 
     async with session_factory() as session:

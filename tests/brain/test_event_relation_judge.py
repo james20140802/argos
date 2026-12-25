@@ -5,6 +5,7 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 from argos.brain import event_relation_judge as judge
@@ -61,6 +62,8 @@ def test_parse_answer_reads_verdict_and_reason(text, verdict, reason):
         _answer("NOT SEQUEL", "x"),
         _answer("SEQUEL or UNRELATED", "x"),
         _answer("SEQUEL", "  "),
+        _answer("SEQUEL", "..."),
+        _answer("UNRELATED", "— !?"),
         '{"verdict": "SEQUEL"}',
         '{"reason": "x"}',
         '{"verdict": true, "reason": "x"}',
@@ -314,6 +317,27 @@ async def test_infra_error_stops_keeps_saved_and_unloads(world):
     assert len(world.saved) == 1
     assert report.failure == "Ollama 연결 실패"
     assert (report.asked, report.follows) == (1, 1)
+    assert client.unloads == ["small"]
+
+
+@pytest.mark.parametrize(
+    "cause, reason",
+    [
+        (httpx.ReadTimeout("slow"), "모델 응답 시간 초과"),
+        (httpx.ConnectTimeout("no route"), "Ollama 연결 실패"),
+        (httpx.ConnectError("refused"), "Ollama 연결 실패"),
+    ],
+)
+async def test_timeout_is_reported_apart_from_connection_failure(world, cause, reason):
+    error = OllamaInfraError(str(cause))
+    error.__cause__ = cause
+    world.events = _five_pairs()
+    client = _Client([error])
+
+    report = await world.run(client)
+
+    assert report.failure == reason
+    assert len(client.queries) == 1
     assert client.unloads == ["small"]
 
 

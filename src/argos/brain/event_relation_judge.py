@@ -13,6 +13,8 @@ import time
 import uuid
 from dataclasses import dataclass
 
+import httpx
+
 from argos.brain import event_relation_store, llm_client
 from argos.brain import event_relation_verdict_store as store
 from argos.brain._language import language_directive
@@ -113,7 +115,7 @@ def parse_answer(text: str) -> tuple[RelationVerdict, str] | None:
         return None
     verdict = _WORDS.get(word.strip().upper())
     reason = _squash(reason)[:REASON_CHARS]
-    if verdict is None or not reason:
+    if verdict is None or not any(char.isalnum() for char in reason):
         return None
     return verdict, reason
 
@@ -137,6 +139,12 @@ class RelationJudgeReport:
 def failure_reason(exc: Exception) -> str:
     """로그·보고에 쓰는 한 줄. SQL 오류의 긴 본문은 첫 줄만 남긴다."""
     if isinstance(exc, OllamaInfraError):
+        cause = exc.__cause__
+        # 연결 자체의 시간 초과는 연결 실패다.
+        if isinstance(cause, httpx.TimeoutException) and not isinstance(
+            cause, httpx.ConnectTimeout
+        ):
+            return "모델 응답 시간 초과"
         return "Ollama 연결 실패"
     lines = str(exc).strip().splitlines()
     name = type(exc).__name__
