@@ -15,6 +15,7 @@ from argos.brain.event_correction import (
     CorrectionResult,
     SkippedCandidate,
 )
+from argos.brain.event_relation_judge import RelationJudgeReport
 from argos.brain.graph_backend import GraphLibsUnavailable
 from argos.brain.recluster_candidates import (
     MergeCandidate,
@@ -22,6 +23,7 @@ from argos.brain.recluster_candidates import (
     SplitCandidate,
 )
 from argos.cli import _graph_install_commands, main
+from argos.config import EventDetectionConfig, settings
 
 D1, D2 = uuid.UUID(int=1), uuid.UUID(int=2)
 E1, E2, E3, E4, E5 = (uuid.UUID(int=100 + i) for i in range(1, 6))
@@ -181,3 +183,101 @@ def test_print_failure_after_apply_is_not_reported_as_correction_failure(
         main(["correct-events", *PERIOD])
     assert applied["calls"] == 1
     assert "교정 실패" not in capsys.readouterr().err
+
+
+# --- ARG-342: 교정 뒤 이어진 사건 판정 -----------------------------------------
+
+
+@pytest.fixture
+def fake_judge(monkeypatch):
+    seen: dict[str, int] = {"calls": 0}
+
+    def _set(report=None, error: Exception | None = None):
+        async def _fake():
+            seen["calls"] += 1
+            if error is not None:
+                raise error
+            return report
+
+        monkeypatch.setattr(cli_module, "_judge_relations_for_cli", _fake)
+        return seen
+
+    return _set
+
+
+def _enable_judge(monkeypatch, value: bool = True) -> None:
+    monkeypatch.setattr(settings.user.event_detection, "relation_judge_enabled", value)
+
+
+def test_relation_judge_off_by_default_is_never_called(
+    monkeypatch, fake_recluster, fake_apply, fake_judge, capsys
+):
+    assert EventDetectionConfig().relation_judge_enabled is False
+    assert EventDetectionConfig().relation_judge_max_pairs == 300
+    _enable_judge(monkeypatch, False)
+    fake_recluster(_candidates())
+    fake_apply(CorrectionResult())
+    judged = fake_judge(error=AssertionError("off"))
+    assert main(["correct-events", *PERIOD]) == 0
+    assert "이어진 사건 판정" not in capsys.readouterr().out
+    assert judged["calls"] == 0
+
+
+def test_relation_judge_runs_after_corrections_are_printed(
+    monkeypatch, fake_recluster, fake_apply, fake_judge, capsys
+):
+    _enable_judge(monkeypatch)
+    fake_recluster(_candidates())
+    fake_apply(CorrectionResult())
+    judged = fake_judge(RelationJudgeReport(model="m", candidates=4, asked=4))
+    assert main(["correct-events", *PERIOD]) == 0
+    out = capsys.readouterr().out
+    assert judged["calls"] == 1
+    assert out.index("합침 반영") < out.index("이어진 사건 판정: 후보 4쌍, 물음 4쌍")
+
+
+@pytest.mark.parametrize(
+    "extra, recluster_error, apply_error",
+    [
+        (["--dry-run"], None, None),
+        ([], OSError("db down"), None),
+        ([], None, RuntimeError("boom")),
+        ([], GraphLibsUnavailable(), None),
+    ],
+)
+def test_relation_judge_skipped_on_dry_run_failure_and_missing_libs(
+    extra, recluster_error, apply_error,
+    monkeypatch, fake_recluster, fake_apply, fake_judge,
+):
+    _enable_judge(monkeypatch)
+    fake_recluster(_candidates(), error=recluster_error)
+    fake_apply(CorrectionResult(), error=apply_error)
+    judged = fake_judge(RelationJudgeReport(model="m"))
+    main(["correct-events", *extra, *PERIOD])
+    assert judged["calls"] == 0
+
+
+def test_relation_judge_exception_is_one_line_and_exit_zero(
+    monkeypatch, fake_recluster, fake_apply, fake_judge, capsys
+):
+    _enable_judge(monkeypatch)
+    fake_recluster(_candidates())
+    fake_apply(CorrectionResult())
+    fake_judge(error=RuntimeError("boom\nsecond line"))
+    assert main(["correct-events", *PERIOD]) == 0
+    captured = capsys.readouterr()
+    assert "합침 반영" in captured.out
+    assert "이어진 사건 판정: 실패 — RuntimeError: boom\n" in captured.out
+    assert "second line" not in captured.out + captured.err
+    assert "Traceback" not in captured.out + captured.err
+
+
+def test_relation_judge_failure_report_exits_zero(
+    monkeypatch, fake_recluster, fake_apply, fake_judge, capsys
+):
+    _enable_judge(monkeypatch)
+    fake_recluster(_candidates())
+    fake_apply(CorrectionResult())
+    fake_judge(RelationJudgeReport(model="m", failure="Ollama 연결 실패"))
+    assert main(["correct-events", *PERIOD]) == 0
+    assert "실패 — Ollama 연결 실패 (저장 0건은 유지)" in capsys.readouterr().out

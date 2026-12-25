@@ -2484,6 +2484,47 @@ async def _apply_corrections_for_cli(candidates):
     return await apply_corrections(AsyncSessionLocal, candidates)
 
 
+# 테스트가 갈아 끼울 수 있도록 모듈 속성으로 둔다 — 판정은 DB와 모델을 쓴다.
+async def _judge_relations_for_cli():
+    from argos.brain.event_relation_judge import judge_relations
+
+    return await judge_relations(
+        AsyncSessionLocal, config=settings.user.event_detection
+    )
+
+
+async def _dispose_engine_quietly() -> None:
+    """asyncio.run()이 끝나기 전에 풀을 비운다 — 다음 루프가 옛 연결을 물지 않게.
+
+    정리 실패가 이미 커밋한 결과를 실패로 바꾸면 안 되므로 경고만 남긴다.
+    """
+    from argos import database
+
+    try:
+        await database.engine.dispose()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).warning("engine dispose failed: %s", exc)
+
+
+def _run_relation_judge() -> None:
+    """교정 뒤 별도 단계(ARG-342). 어떤 실패도 한 줄로 끝내고 종료 코드를 바꾸지 않는다."""
+    from argos.brain.event_relation_judge import failure_reason, format_report
+
+    async def _run_once():
+        try:
+            return await _judge_relations_for_cli()
+        finally:
+            await _dispose_engine_quietly()
+
+    try:
+        for line in format_report(asyncio.run(_run_once())):
+            print(line)
+    except Exception as exc:  # noqa: BLE001
+        reason = failure_reason(exc)
+        logging.getLogger(__name__).warning("relation judge failed: %s", reason)
+        print(f"이어진 사건 판정: 실패 — {reason}")
+
+
 def _print_correction_result(result, *, start: datetime, end: datetime) -> None:
     print(
         f"correct-events: {start.date().isoformat()} ~ {end.date().isoformat()}"
@@ -2514,9 +2555,17 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
     from argos.brain.graph_backend import GraphLibsUnavailable
 
     dry_run = bool(getattr(args, "dry_run", False))
+    judge = not dry_run and settings.user.event_detection.relation_judge_enabled
 
     async def _run_once():
         """반영 결과를 돌려준다. dry-run 이면 리포트만 찍고 None."""
+        try:
+            return await _correct()
+        finally:
+            if judge:  # 판정이 두 번째 이벤트 루프를 연다
+                await _dispose_engine_quietly()
+
+    async def _correct():
         async with AsyncSessionLocal() as session:
             candidates = await _recluster_period_for_cli(
                 session, start=start, end=end, **_recluster_kwargs(args)
@@ -2553,6 +2602,8 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
     # 반영이 이미 커밋된 뒤의 출력 실패가 "교정 실패"로 보고되지 않게 try 밖에서 찍는다.
     if result is not None:
         _print_correction_result(result, start=start, end=end)
+        if judge:
+            _run_relation_judge()
     return EXIT_OK
 
 
@@ -3150,7 +3201,7 @@ def _build_parser() -> argparse.ArgumentParser:
 # |---|---|---|
 # | run | 대상 | cli._run -> brain pipeline (triage/event naming LLM) |
 # | add | 대상 | cli._add -> 같은 brain pipeline |
-# | correct-events | 대상; --dry-run은 짝 확인이 켜졌을 때만 | cli._cmd_correct_events -> recluster.recluster_period -> pair_check.check_ambiguous_pairs (LLM, config.pair_check_enabled·max_calls>0일 때). 반영 경로는 설정 토글과 무관하게 대상 |
+# | correct-events | 대상; --dry-run은 짝 확인이 켜졌을 때만 | cli._cmd_correct_events -> recluster.recluster_period -> pair_check.check_ambiguous_pairs (LLM, config.pair_check_enabled·max_calls>0일 때). 반영 경로는 설정 토글과 무관하게 대상. 반영 뒤 event_relation_judge.judge_relations(LLM small, config.relation_judge_enabled일 때)도 같은 순번 안 |
 # | taxonomy assign | 대상 (--dry-run 포함) | taxonomy_cli._assign -> _make_plan: 계획을 LLM으로 만든 뒤에야 --dry-run 분기 |
 # | taxonomy draft | 대상, --seed 비대상 | taxonomy_cli._draft: --seed는 tx.SPIKE_SEED, 아니면 taxonomy_draft.build_draft(LLM) |
 # | taxonomy eval | --tree spike이면서 --assignments가 없을 때만 | taxonomy_cli.eval 인자 설명 "spike ... LLM 사용"; confirmed는 DB 읽기, --assignments는 파일 채점(_eval이 모델 없이 predicted를 읽음) |

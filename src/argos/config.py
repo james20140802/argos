@@ -493,6 +493,10 @@ class EventDetectionConfig(BaseModel):
     relation_lookback_days: float = Field(default=90.0, gt=0.0)
     # 두 사건 시각 차이가 이 일수 미만이면 시간 순서가 분명하지 않다고 본다.
     relation_min_gap_days: float = Field(default=1.0, ge=0.0)
+    # ARG-342: 교정 뒤 후보 쌍을 작은 모델에 묻는 단계. 구간이 잠정값이라 꺼 둔다.
+    relation_judge_enabled: bool = False
+    # 한 번 실행에서 묻는 쌍의 상한. 넘친 쌍은 다음 실행으로 넘긴다.
+    relation_judge_max_pairs: int = Field(default=300, ge=0)
 
     @model_validator(mode="after")
     def _relation_band_is_ordered(self) -> "EventDetectionConfig":

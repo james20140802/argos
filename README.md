@@ -321,6 +321,18 @@ uv run argos relation-candidates               # 칸별 예시 3개
 uv run argos relation-candidates --examples 10
 ```
 
+#### 이어진 사건 판정 (기본 꺼짐)
+
+켜면 `argos correct-events`가 교정을 반영한 뒤, 유사도 구간 안의 후보 쌍을 작은 모델(`ollama.model_triage`)에 물어 판정과 근거를 `event_relations` 표에 저장합니다. 한 번 실행에 `relation_judge_max_pairs`(기본 300)쌍까지만 묻습니다. 판정이 실패해도 교정 결과는 그대로입니다. 표가 없으면 `alembic upgrade head`를 먼저 실행하세요.
+
+```toml
+# ~/.config/argos/config.toml
+[event_detection]
+relation_judge_enabled = true
+```
+
+**ARG-343(이미 판정한 쌍은 다시 묻지 않기)이 들어가기 전에는 켜지 마세요.** 지금 켜면 매일 같은 쌍을 다시 묻습니다.
+
 ## Testing
 
 ```bash
