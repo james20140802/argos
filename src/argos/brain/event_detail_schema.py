@@ -213,6 +213,55 @@ def _is_marked_token(token: str) -> bool:
     )
 
 
+COMMON_ACRONYMS: frozenset[str] = frozenset(
+    """
+    ai ml agi nlp llm slm vlm rag gpu cpu tpu npu ram vram ssd api sdk cli gui ui ux ide os db
+    sql http https url json xml html css pdf csv kb mb gb tb hn faq diy ceo cto cfo saas ci cd
+    pr qa it ar vr iot us usa uk eu un fast run new how why what now free open best top the and
+    for not all with from
+    """.split()
+)
+"""대문자로 써도 고유명이 아닌 약어·일반어(소문자). ARG-352.
+
+철자로는 이름처럼 보이지만 한국어 요약은 이런 말을 빼거나 풀어 쓴다. 필수로 걸면 멀쩡한
+요약이 계속 실패한다. 나라·기구 약어(US·UK·EU·UN)는 번역이 정당해서 넣었다.
+대문자라는 이유만으로는 빼지 않는다 — IBM·AWS 같은 진짜 이름은 지켜야 한다.
+"""
+
+_EDGE_PUNCT_RE = re.compile(r"^\W+|\W+$")
+_ACRONYM_SHAPE_RE = re.compile(r"[A-Z]+s?")
+_ORDINARY_WORD_RE = re.compile(r"[A-Za-z][a-z]{2,}|[Aa]s?|[Tt]o|[Ii]n|[Oo][fn]")
+"""약어에 이어 붙는 일반 낱말(``Native``·``Judge``·``as``). 안쪽 대문자·숫자는 안 된다."""
+_JOINER_RE = re.compile(r"[-/]")
+
+
+def _is_listed_acronym(part: str) -> bool:
+    """전부 대문자(복수형 ``LLMs`` 포함)이면서 :data:`COMMON_ACRONYMS`에 있는가."""
+    if not _ACRONYM_SHAPE_RE.fullmatch(part):
+        return False
+    lowered = part.lower()
+    return lowered in COMMON_ACRONYMS or lowered.removesuffix("s") in COMMON_ACRONYMS
+
+
+def _is_common_acronym(token: str) -> bool:
+    """필수 이름이 될 수 없는 흔한 약어 낱말인가.
+
+    ``AI-Native``·``CI/CD``처럼 이은 낱말은 조각마다 약어 또는 일반 낱말이고 약어가
+    하나는 있어야 한다. 숫자가 있으면(``GPT-5``·``AI-2027``) 언제나 이름이다.
+    """
+    token = _POSSESSIVE_RE.sub("", _EDGE_PUNCT_RE.sub("", token))
+    if any(c.isdigit() for c in token):
+        return False
+    if _is_listed_acronym(token):
+        return True
+    parts = _JOINER_RE.split(token)
+    return (
+        len(parts) > 1
+        and all(_is_listed_acronym(p) or _ORDINARY_WORD_RE.fullmatch(p) for p in parts)
+        and any(_is_listed_acronym(p) for p in parts)
+    )
+
+
 def _count_as_word(needle: str, haystack: str) -> int:
     """낱말 단위로 대소문자 그대로 센다. ``openai.com``·``llm-course`` 같은 주소·식별자 속은 뺀다."""
     pattern = rf"(?<![\w./@-]){re.escape(needle)}(?![\w-]|[./]\w)"
@@ -255,6 +304,9 @@ def _name_core(name: str, evidence: str, titles: Sequence[str]) -> str | None:
 
     - 철자로 고유명이 드러나는 낱말이 있으면 그 첫 연속 구간만 남긴다
       (``Personalize ChatGPT`` -> ``ChatGPT``, ``Welcome Fireworks.ai`` -> ``Fireworks.ai``).
+      그 구간 안에서 다시 흔한 약어(:func:`_is_common_acronym`)를 잘라낸다
+      (``OpenAI API`` -> ``OpenAI``). 구간이 전부 약어면 ``None``이다 — 구간 밖 이름이나
+      아래의 '제목 밖 근거' 경로로 넘기지 않는다(``Show HN`` 전체가 다시 필수가 된다).
     - 그런 낱말이 없으면(``Hugging Face``·``Build Datasets``) 제목 밖 근거에 같은
       철자로 나올 때만 남긴다 — 헤드라인 조각은 본문에 그대로 다시 나오지 않는다.
       그래도 소문자 꼴이 근거에 따로 나오면 일반어다(``Downloads``·``Long-context``).
@@ -268,7 +320,15 @@ def _name_core(name: str, evidence: str, titles: Sequence[str]) -> str | None:
         end = start
         while end + 1 < len(tokens) and marked[end + 1]:
             end += 1
-        core = " ".join(tokens[start : end + 1])
+        run = tokens[start : end + 1]
+        common = [_is_common_acronym(token) for token in run]
+        if all(common):
+            return None
+        first = common.index(False)
+        last = first
+        while last + 1 < len(run) and not common[last + 1]:
+            last += 1
+        core = " ".join(run[first : last + 1])
     else:
         core = " ".join(tokens)
         if not _appears_outside_titles(core, evidence, titles):
