@@ -310,7 +310,10 @@ def test_batch_shaped_token_without_yc_is_unchanged():
 
 @pytest.mark.parametrize(
     "name",
-    ["IBM", "AWS", "NVIDIA", "AMD", "MCP", "LEGO", "CERN", "AT&T", "RISC-V", "GPT-OSS"],
+    [
+        "IBM", "AWS", "NVIDIA", "AMD", "MCP", "LEGO", "CERN", "AT&T", "RISC-V", "GPT-OSS",
+        "DBS", "KBS", "ENS", "CIS", "ARS", "MLS", "OSS", "D.B.S",
+    ],
 )
 def test_all_caps_real_names_stay_required(name):
     assert _required_from_title(name, f"Show {name} something") == [name]
@@ -318,6 +321,16 @@ def test_all_caps_real_names_stay_required(name):
 
 def test_company_before_a_common_acronym_is_kept():
     assert _required_from_title("AMD GPU", "AMD GPU roadmap") == ["AMD"]
+
+
+def test_bank_name_ending_in_capital_s_is_not_read_as_a_plural():
+    """``DBS``는 ``DB``의 복수형이 아니다 — 복수 표시는 소문자 ``s``뿐이다."""
+    assert _required_from_title("DBS Bank", "DBS Bank update") == ["DBS"]
+
+
+@pytest.mark.parametrize("token", ["GPUs", "FLOPs"])
+def test_lowercase_plural_acronyms_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
 
 
 def test_per_doc_budget_splits_and_clamps():

@@ -247,7 +247,8 @@ def _is_listed_acronym(part: str) -> bool:
     if not _ACRONYM_SHAPE_RE.fullmatch(part):
         return False
     lowered = part.lower()
-    return lowered in COMMON_ACRONYMS or lowered.removesuffix("s") in COMMON_ACRONYMS
+    # 복수 표시는 소문자 ``s``뿐이다. 대문자 ``S``까지 떼면 ``DBS``·``KBS``가 ``DB``·``KB``가 된다.
+    return lowered in COMMON_ACRONYMS or (part.endswith("s") and lowered[:-1] in COMMON_ACRONYMS)
 
 
 def _is_common_acronym(token: str) -> bool:
