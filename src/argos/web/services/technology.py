@@ -83,6 +83,14 @@ class BranchPageView:
 
 
 @dataclass(frozen=True)
+class BranchChoiceGroup:
+    """신고에서 고를 수 있는 갈래 — 위 갈래 하나와 그 아래 갈래들 (ARG-346)."""
+
+    parent: BranchRef
+    children: tuple[BranchRef, ...]
+
+
+@dataclass(frozen=True)
 class TechPageView:
     entity_id: uuid.UUID
     name: str
@@ -306,3 +314,46 @@ async def fetch_branch_page(
             for b in targets
         ),
     )
+
+
+async def fetch_branch_choices(session: AsyncSession) -> tuple[BranchChoiceGroup, ...]:
+    """확정 갈래를 위 갈래별로 — position, 이름 순. 아래 갈래 없는 위 갈래는 뺀다."""
+    rows = (
+        await session.execute(
+            select(RoleBranch.id, RoleBranch.name, RoleBranch.parent_id).order_by(
+                RoleBranch.position, RoleBranch.name
+            )
+        )
+    ).all()
+    children: dict[uuid.UUID, list[BranchRef]] = {}
+    for branch_id, name, parent_id in rows:
+        if parent_id is not None:
+            children.setdefault(parent_id, []).append(BranchRef(id=branch_id, name=name))
+    return tuple(
+        BranchChoiceGroup(
+            parent=BranchRef(id=branch_id, name=name), children=tuple(children[branch_id])
+        )
+        for branch_id, name, parent_id in rows
+        if parent_id is None and branch_id in children
+    )
+
+
+async def fetch_current_choice(
+    session: AsyncSession, canonical_id: uuid.UUID
+) -> Optional[str]:
+    """갈래 목록에서 표시할 현재 값 — 갈래 id, 신고한 "해당 없음"이면 ``"none"``."""
+    # Lazy: 웹 앱 import 그래프에 argos.services를 넣지 않는다(위 names_for와 같은 이유).
+    from argos.services.classification_report import REPORTED_NONE
+
+    row = (
+        await session.execute(
+            select(RoleAssignment.branch_id, RoleAssignment.unclassified_reason).where(
+                RoleAssignment.entity_id == canonical_id
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    if row.branch_id is not None:
+        return str(row.branch_id)
+    return "none" if row.unclassified_reason == REPORTED_NONE else None

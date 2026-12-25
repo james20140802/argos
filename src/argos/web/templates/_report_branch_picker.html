@@ -1,0 +1,15 @@
+{# "분류가 틀렸어요" 갈래 목록 (ARG-346). 아래 갈래만 고를 수 있고 위 갈래로 묶는다. #}
+{% macro choice(value, label) -%}
+<button type="button" class="branch-choice"{% if current == value %} aria-current="true"{% endif %} hx-post="/tech/{{ entity_id }}/report/branch?branch_id={{ value }}" hx-target="#tech-page" hx-swap="outerHTML" hx-disabled-elt="this">{{ label }}</button>
+{%- endmacro %}
+<div class="branch-picker">
+  {% for group in groups %}
+  <div class="branch-picker__group" role="group" aria-label="{{ group.parent.name }}">
+    <p class="branch-picker__parent">{{ group.parent.name }}</p>
+    {% for child in group.children %}
+    {{ choice(child.id | string, child.name) }}
+    {% endfor %}
+  </div>
+  {% endfor %}
+  {{ choice("none", "해당 없음") }}
+</div>

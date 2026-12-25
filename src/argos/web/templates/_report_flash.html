@@ -1,0 +1,9 @@
+{# 신고 확인·되돌리기·오류 한 줄. 뒤 신고 종류도 같은 조각을 쓴다 (ARG-346). #}
+{%- if flash %}
+<p class="report-flash__line{% if flash.error %} report-flash__line--error{% endif %}" role="{{ 'alert' if flash.error else 'status' }}">
+  <span>{{ flash.message }}</span>
+  {%- if flash.undo_url %}
+  <button type="button" class="report-flash__undo" data-report-undo hx-post="{{ flash.undo_url }}" hx-target="#tech-page" hx-swap="outerHTML" hx-disabled-elt="this">되돌리기</button>
+  {%- endif %}
+</p>
+{%- endif -%}

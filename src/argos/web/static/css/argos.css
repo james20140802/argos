@@ -1563,6 +1563,24 @@ code { font: 500 0.92em/1 var(--font-mono); }
 .branch-techs li { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .branch-empty { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 
+/* 신고: 더보기 메뉴 · 갈래 목록 · 확인 한 줄 (ARG-346) */
+.detail-head--menu { position: relative; }
+.detail-head--menu .tech-name { padding-right: 48px; }
+.more-menu { position: absolute; top: 0; right: 0; }
+.more-menu__toggle { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 999px; background: var(--fill); color: var(--ink); cursor: pointer; list-style: none; }
+.more-menu__toggle::-webkit-details-marker { display: none; }
+.more-menu__panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 26; width: min(280px, calc(100vw - 40px)); max-height: min(60vh, 420px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--hairline); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow-float); }
+.more-menu__item, .branch-choice { display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--ink); font: 500 15px/1.35 var(--font); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.more-menu__item:hover, .branch-choice:hover { background: var(--fill); }
+.branch-picker { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 4px; }
+.branch-picker__parent { margin: 8px 10px 2px; font: 600 12px/1.4 var(--font); color: var(--muted); overflow-wrap: anywhere; }
+.branch-choice[aria-current="true"] { background: var(--fill-2); font-weight: 700; }
+.branch-choice:disabled { opacity: 0.5; cursor: progress; }
+.report-flash:empty { margin-top: -20px; }
+.report-flash__line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0; padding: 10px 14px; border-radius: var(--r-md); background: var(--fill); font: 600 14px/1.4 var(--font); }
+.report-flash__line--error { color: var(--pass); }
+.report-flash__undo { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+
 /* === 9. Accessibility === */
 @media (prefers-reduced-motion: reduce) {
   /* Gentler, non-vestibular equivalents: fades stay, movement goes. */
