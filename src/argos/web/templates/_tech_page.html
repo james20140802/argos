@@ -1,5 +1,5 @@
 {# 기술 페이지 본문 (ARG-318). 신고·되돌리기(ARG-346)가 이 조각을 통째로 바꿔 끼운다. #}
-<article id="tech-page" class="detail detail--tech" data-entity-id="{{ tech.entity_id }}">
+<article id="tech-page" hx-history="false" class="detail detail--tech" data-entity-id="{{ tech.entity_id }}">
   <a class="back-link" href="/feed">
     <svg aria-hidden="true" viewBox="0 0 12 20" width="10" height="17"><path d="M10 2 2 10l8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
     관측 피드
@@ -24,7 +24,11 @@
     {% endif %}
   </header>
 
-  <div id="report-flash" class="report-flash" aria-live="polite">{% include "_report_flash.html" %}</div>
+  {# 확인(되돌리기 링크 포함)과 오류는 자리가 따로다 — 실패가 아직 유효한 링크를 지우지 않게. #}
+  <div id="report-flash" class="report-flash" aria-live="polite">
+    <div id="report-confirm">{% include "_report_flash.html" %}</div>
+    <div id="report-error"></div>
+  </div>
 
   {# 비슷한 역할 (ARG-327): 같은 아래 갈래의 다른 기술. 근거 없는 줄은 나열 문구를 달지 않는다. #}
   {% if similar %}

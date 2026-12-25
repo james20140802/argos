@@ -200,7 +200,7 @@ def test_post_keeps_similar_view_from_current_url(monkeypatch, path, query, simi
 
 def _assert_one_line(resp, message: str) -> None:
     assert resp.status_code == 200
-    assert resp.headers["HX-Retarget"] == "#report-flash"
+    assert resp.headers["HX-Retarget"] == "#report-error"  # 확인·되돌리기 자리는 그대로
     assert resp.headers["HX-Reswap"] == "innerHTML"
     assert resp.text.count('role="alert"') == 1
     assert message in resp.text
@@ -253,7 +253,7 @@ def test_saved_report_is_still_confirmed_when_page_redraw_fails(monkeypatch):
     w.page_fail = True
     resp = _client(monkeypatch, w).post(_url(w))
     assert resp.status_code == 200
-    assert resp.headers["HX-Retarget"] == "#report-flash"
+    assert resp.headers["HX-Retarget"] == "#report-confirm"
     assert "반영했어요" in resp.text and f"/reports/{w.report_id}/undo" in resp.text
     assert 'role="alert"' not in resp.text
 
@@ -263,3 +263,46 @@ def test_alias_post_reports_canonical(monkeypatch):
     resp = _client(monkeypatch, w).post(f"/tech/{uuid.UUID(int=1)}/report/branch?branch_id={w.new.id}")
     assert resp.status_code == 200 and "반영했어요" in resp.text
     assert w.calls == [(w.entity_id, w.new.id)]
+
+
+def test_confirmation_and_error_have_separate_slots(monkeypatch):
+    w = _World()
+    client = _client(monkeypatch, w)
+    body = client.get(f"/tech/{w.entity_id}").text
+    assert '<div id="report-confirm"></div>' in body
+    assert '<div id="report-error"></div>' in body
+    after = client.post(_url(w)).text
+    assert '<div id="report-error"></div>' in after
+    confirm = after[after.index('id="report-confirm"') : after.index('id="report-error"')]
+    assert 'tabindex="-1"' in confirm and "되돌리기" in confirm
+
+
+def test_report_controls_are_synced_and_marked(monkeypatch):
+    w = _World()
+    client = _client(monkeypatch, w)
+    picker = client.get(f"/tech/{w.entity_id}/report/branch").text
+    assert picker.count('hx-sync="closest .more-menu:drop"') == 3
+    assert picker.count("data-report-action") == 3
+    page = client.post(_url(w)).text
+    undo = _button(page, "/undo")
+    assert "data-report-action" in undo and 'hx-sync="previous .more-menu:drop"' in undo
+    assert "data-report-action" in _button(page, "/report/branch")
+
+
+def test_tech_page_is_kept_out_of_htmx_history_cache(monkeypatch):
+    w = _World()
+    client = _client(monkeypatch, w)
+    for body in (client.get(f"/tech/{w.entity_id}").text, client.post(_url(w)).text):
+        tag = body[body.index('<article id="tech-page"') :]
+        assert 'hx-history="false"' in tag[: tag.index(">")]
+
+
+def test_expected_refusal_is_logged_without_traceback(monkeypatch, caplog):
+    from argos.services.classification_report import ReportError
+
+    w = _World()
+    w.fail = ReportError("이미 되돌린 신고예요.")
+    with caplog.at_level("INFO", logger="argos.web"):
+        _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo")
+    records = [r for r in caplog.records if r.name == "argos.web"]
+    assert [r.levelname for r in records] == ["INFO"] and not records[0].exc_info

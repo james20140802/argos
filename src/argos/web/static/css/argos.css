@@ -1576,7 +1576,9 @@ code { font: 500 0.92em/1 var(--font-mono); }
 .branch-picker__parent { margin: 8px 10px 2px; font: 600 12px/1.4 var(--font); color: var(--muted); overflow-wrap: anywhere; }
 .branch-choice[aria-current="true"] { background: var(--fill-2); font-weight: 700; }
 .branch-choice:disabled { opacity: 0.5; cursor: progress; }
-.report-flash:empty { margin-top: -20px; }
+.report-flash { display: flex; flex-direction: column; gap: 8px; }
+.report-flash > div:empty { display: none; }
+.report-flash:not(:has(p)) { margin-top: -20px; }
 .report-flash__line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0; padding: 10px 14px; border-radius: var(--r-md); background: var(--fill); font: 600 14px/1.4 var(--font); }
 .report-flash__line--error { color: var(--pass); }
 .report-flash__undo { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }

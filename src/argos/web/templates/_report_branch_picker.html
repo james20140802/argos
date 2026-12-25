@@ -1,6 +1,6 @@
 {# "분류가 틀렸어요" 갈래 목록 (ARG-346). 아래 갈래만 고를 수 있고 위 갈래로 묶는다. #}
 {% macro choice(value, label) -%}
-<button type="button" class="branch-choice"{% if current == value %} aria-current="true"{% endif %} hx-post="/tech/{{ entity_id }}/report/branch?branch_id={{ value }}" hx-target="#tech-page" hx-swap="outerHTML" hx-disabled-elt="this">{{ label }}</button>
+<button type="button" class="branch-choice" data-report-action{% if current == value %} aria-current="true"{% endif %} hx-post="/tech/{{ entity_id }}/report/branch?branch_id={{ value }}" hx-target="#tech-page" hx-swap="outerHTML" hx-sync="closest .more-menu:drop" hx-disabled-elt="this">{{ label }}</button>
 {%- endmacro %}
 <div class="branch-picker">
   {% for group in groups %}

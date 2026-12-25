@@ -16,7 +16,7 @@ class AssignmentSource(str, enum.Enum):
     """배정을 누가 했나. 자동 배치는 ``Manual`` 행을 바꾸지 않는다."""
 
     AUTO = "Auto"
-    # 신고 교정(ARG-317)이 쓸 자리.
+    # 사람의 신고 교정(ARG-346) — ``services/classification_report.py``가 쓴다.
     MANUAL = "Manual"
 
 

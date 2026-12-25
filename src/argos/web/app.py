@@ -202,13 +202,14 @@ def _report_error(message: str) -> Exception:
     return ReportError(message)
 
 
-def _report_failure_message(exc: Exception) -> str:
-    """``ReportError``는 그 문구 그대로, 나머지는 내부 사정을 드러내지 않는 한 줄."""
+def _report_failure(exc: Exception) -> tuple[str, bool]:
+    """(보일 한 줄, 예상한 거절인가). ``ReportError``는 그 문구 그대로, 나머지는 내부
+    사정을 드러내지 않는 한 줄."""
     from argos.services.classification_report import ReportError
 
     if isinstance(exc, ReportError):
-        return exc.message
-    return "반영하지 못했어요. 잠시 뒤 다시 시도해 주세요."
+        return exc.message, True
+    return "반영하지 못했어요. 잠시 뒤 다시 시도해 주세요.", False
 
 
 async def resolve_event(session, event_id: uuid.UUID) -> uuid.UUID:
@@ -1009,19 +1010,26 @@ def build_web_app(
 
     # --- 분류 신고 (ARG-346) -------------------------------------------------
     # 응답은 모두 HTML 조각이다. 실패는 200 + HX-Retarget으로 페이지를 그대로 둔 채
-    # 한 줄만 띄운다 (htmx는 4xx/5xx 본문을 끼우지 않는다).
+    # 한 줄만 띄운다 (htmx는 4xx/5xx 본문을 끼우지 않는다). 오류는 확인과 다른 자리에
+    # 넣어 되돌리기 링크를 남긴다. 다시 그리기는 기술 페이지 전용이다 — 다른 화면에서
+    # 되돌리는 신고 종류는 그 이슈(ARG-347~350)가 다시 그리기를 더해야 한다.
 
     def _flash_only(request: Request, flash: dict) -> HTMLResponse:
         response = request.app.state.templates.TemplateResponse(
             request, "_report_flash.html", {"flash": flash}
         )
-        response.headers["HX-Retarget"] = "#report-flash"
+        response.headers["HX-Retarget"] = (
+            "#report-error" if flash.get("error") else "#report-confirm"
+        )
         response.headers["HX-Reswap"] = "innerHTML"
         return response
 
     async def _report_failed(request: Request, session, exc: Exception) -> HTMLResponse:
-        message = _report_failure_message(exc)
-        _log.error("report failed on %s", request.url.path, exc_info=exc)
+        message, expected = _report_failure(exc)
+        if expected:
+            _log.info("report refused on %s: %s", request.url.path, message)
+        else:
+            _log.error("report failed on %s", request.url.path, exc_info=exc)
         await _rollback_quietly(session, "report")
         return _flash_only(request, {"message": message, "error": True})
 

@@ -2,7 +2,7 @@
 <details class="more-menu">
   <summary class="more-menu__toggle" aria-label="더보기"><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></summary>
   <div class="more-menu__panel">
-    <button type="button" class="more-menu__item" hx-get="/tech/{{ tech.entity_id }}/report/branch" hx-target="#report-panel" hx-swap="innerHTML">분류가 틀렸어요</button>
+    <button type="button" class="more-menu__item" data-report-action hx-get="/tech/{{ tech.entity_id }}/report/branch" hx-target="#report-panel" hx-swap="innerHTML">분류가 틀렸어요</button>
     <div id="report-panel"></div>
   </div>
 </details>

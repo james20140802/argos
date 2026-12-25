@@ -26,24 +26,43 @@
     if (toggle) toggle.focus();
   });
 
-  // 서버가 보낸 오류 한 줄이 열린 메뉴에 가리지 않게 닫는다.
+  // 신고 요청을 내는 요소는 모두 data-report-action을 단다 — 새 항목도 그것만 달면 된다.
+
+  // 서버가 보낸 한 줄이 열린 메뉴에 가리지 않게 닫는다. 저장은 됐는데 확인만 온 경우
+  // (#report-confirm)에는 앞선 오류를 지운다.
   document.addEventListener("htmx:afterSwap", function (event) {
     var target = event.detail && event.detail.target;
-    if (target && target.id === "report-flash") closeMenus(null);
+    if (!target) return;
+    if (target.id === "report-error") closeMenus(null);
+    if (target.id === "report-confirm") {
+      closeMenus(null);
+      var error = document.getElementById("report-error");
+      if (error) error.textContent = "";
+    }
+  });
+
+  // 신고·되돌리기가 화면을 바꾸면 누른 버튼이 사라져 초점이 BODY로 간다 — 확인 줄로 옮긴다.
+  document.addEventListener("htmx:afterSettle", function (event) {
+    var detail = event.detail;
+    var elt = detail && detail.requestConfig && detail.requestConfig.elt;
+    if (!elt || !elt.hasAttribute("data-report-action")) return;
+    var target = detail.target;
+    if (!target || (target.id !== "tech-page" && target.id !== "report-confirm")) return;
+    var line = document.querySelector("#report-confirm p");
+    if (line) line.focus({ preventScroll: true });
   });
 
   function fail(event) {
     var elt = event.detail && event.detail.elt;
-    if (!elt || !elt.closest || !elt.closest("#tech-page")) return;
-    if (!elt.closest(".more-menu, [data-report-undo]")) return;
-    var flash = document.getElementById("report-flash");
-    if (!flash) return;
+    if (!elt || !elt.closest || !elt.closest("[data-report-action]")) return;
+    var slot = document.getElementById("report-error");
+    if (!slot) return;
     var line = document.createElement("p");
     line.className = "report-flash__line report-flash__line--error";
     line.setAttribute("role", "alert");
     line.textContent = FAILURE;
-    flash.textContent = "";
-    flash.appendChild(line);
+    slot.textContent = "";
+    slot.appendChild(line);
     closeMenus(null);
   }
   document.addEventListener("htmx:responseError", fail);

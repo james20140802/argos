@@ -1,9 +1,11 @@
-{# 신고 확인·되돌리기·오류 한 줄. 뒤 신고 종류도 같은 조각을 쓴다 (ARG-346). #}
+{# 신고 확인·되돌리기·오류 한 줄 (ARG-346). 뒤 신고 종류도 같은 문구 조각을 쓸 수 있지만,
+   되돌리기 대상은 지금 기술 페이지(#tech-page)다 — 다른 화면의 되돌리기·다시 그리기는
+   그 종류를 더하는 이슈(ARG-347~350)가 붙인다. #}
 {%- if flash %}
-<p class="report-flash__line{% if flash.error %} report-flash__line--error{% endif %}" role="{{ 'alert' if flash.error else 'status' }}">
+<p class="report-flash__line{% if flash.error %} report-flash__line--error{% endif %}" role="{{ 'alert' if flash.error else 'status' }}"{% if not flash.error %} tabindex="-1"{% endif %}>
   <span>{{ flash.message }}</span>
   {%- if flash.undo_url %}
-  <button type="button" class="report-flash__undo" data-report-undo hx-post="{{ flash.undo_url }}" hx-target="#tech-page" hx-swap="outerHTML" hx-disabled-elt="this">되돌리기</button>
+  <button type="button" class="report-flash__undo" data-report-action hx-post="{{ flash.undo_url }}" hx-target="#tech-page" hx-swap="outerHTML" hx-sync="previous .more-menu:drop" hx-disabled-elt="this">되돌리기</button>
   {%- endif %}
 </p>
 {%- endif -%}

@@ -368,3 +368,15 @@ async def test_same_session_sees_new_assignment_after_report() -> None:
             await report_wrong_branch(s, ns.tech, ns.b)
             page = await fetch_tech_page(s, ns.tech)
             assert [b.id for b in page.branch_path] == [ns.top, ns.b]
+
+
+async def test_reported_tech_is_listed_on_the_new_branch_page() -> None:
+    from argos.web.services.technology import fetch_branch_page
+
+    async with _seeded() as (Session, ns):
+        await _report(Session, ns.tech, ns.b)
+        async with Session() as s:
+            new = await fetch_branch_page(s, ns.b)
+            old = await fetch_branch_page(s, ns.a)
+        assert [t.entity_id for g in new.groups for t in g.techs] == [ns.tech]
+        assert [t.entity_id for g in old.groups for t in g.techs] == []
