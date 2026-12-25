@@ -534,6 +534,16 @@ class StaleEvent:
 
 
 @dataclass(frozen=True)
+class RenameFailure:
+    """재명명을 건너뛴 사건 한 건과 그 이유 (ARG-353)."""
+
+    event_id: uuid.UUID
+    title: str | None
+    """건너뛰어 그대로 남은 이름."""
+    reason: str
+
+
+@dataclass(frozen=True)
 class RenameResult:
     """재명명 종료 요약."""
 
@@ -541,6 +551,8 @@ class RenameResult:
     skipped: int
     elapsed_seconds: float = 0.0
     """배치 전체 소요 시간(ARG-310 관측)."""
+    failures: tuple[RenameFailure, ...] = ()
+    """건너뛴 사건마다 하나씩 (ARG-353)."""
 
 
 async def fetch_stale_events(
@@ -624,11 +636,12 @@ async def rename_stale_events(
     필요해진다.
     """
     renamed = 0
-    skipped = 0
+    failures: list[RenameFailure] = []
     pending = 0
     started = time.monotonic()
 
     for event in events:
+        reasons: list[str] = []
         try:
             async with session.begin_nested():
                 applied = await apply_event_naming(
@@ -637,16 +650,19 @@ async def rename_stale_events(
                     event.docs,
                     client=client,
                     expected_updated_at=event.updated_at,
+                    failure_out=reasons,
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("backfill: renaming %s failed: %r", event.event_id, exc)
             applied = False
+            reasons = [f"처리 오류 ({type(exc).__name__})"]
 
         if applied:
             renamed += 1
             pending += 1
         else:
-            skipped += 1
+            reason = reasons[-1] if reasons else "알 수 없는 이유"
+            failures.append(RenameFailure(event.event_id, event.title, reason))
 
         if pending >= batch_size:
             await session.commit()
@@ -656,5 +672,8 @@ async def rename_stale_events(
         await session.commit()
 
     return RenameResult(
-        renamed=renamed, skipped=skipped, elapsed_seconds=time.monotonic() - started
+        renamed=renamed,
+        skipped=len(failures),
+        elapsed_seconds=time.monotonic() - started,
+        failures=tuple(failures),
     )

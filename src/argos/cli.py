@@ -1504,6 +1504,18 @@ def _cmd_resummarize_events(args: argparse.Namespace) -> int:
     )
 
 
+def _skip_reason_line(event_id: uuid.UUID, title: str | None, reason: str) -> str:
+    """건너뛴 사건 한 줄 (ARG-353).
+
+    무인 실행 스크립트가 출력에서 "건너뜀" 줄을 남기고, "✅ N"으로 성공 수를
+    읽고, "다시 요약할 사건이 없습니다"에서 멈춘다. 제목과 이름은 기사에서 온
+    값이라 그 표시를 지우고 한 줄로 접는다.
+    """
+    label = " ".join((title or "").split())[:60] or "(무명)"
+    line = f"  건너뜀 {event_id} {label}: {' '.join(reason.split())}"
+    return line.replace("✅", "").replace("없습니다", "없음")
+
+
 async def _resummarize_events(
     limit: int | None = None,
     dry_run: bool = False,
@@ -1562,6 +1574,8 @@ async def _resummarize_events(
                 await client.unload("large")
             except Exception:  # noqa: BLE001
                 pass
+    for failure in result.failures:
+        print(_skip_reason_line(failure.event_id, failure.title, failure.reason))
     print(
         f"✅ {result.renamed}건 다시 요약, 건너뜀 {result.skipped}건 "
         f"({result.elapsed_seconds:.1f}s)"

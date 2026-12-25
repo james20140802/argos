@@ -269,6 +269,19 @@ async def test_dropped_required_name_retries_with_note_then_fails():
 
 
 @pytest.mark.asyncio
+async def test_show_hn_acronym_missing_from_output_does_not_retry():
+    """ARG-352: 심층 분석에도 같은 필수 이름 규칙 — ``HN``이 빠져도 한 번에 성공한다."""
+    docs = [
+        _doc(1, title="Show HN: Traceforce", body="Show HN post. Traceforce records agent runs.",
+             names=("Show HN", "HN", "Traceforce")),
+    ]
+    client = FakeClient(_ok(core="Traceforce가 공개됐다."))
+    result = await generate_deep_analysis(docs, client=client)
+    assert "HN" not in "".join(s.body for s in result.sections)
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_timeout_is_classified():
     err = OllamaInfraError("t")
     err.__cause__ = httpx.ReadTimeout("t")
