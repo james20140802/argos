@@ -219,13 +219,17 @@ COMMON_ACRONYMS: frozenset[str] = frozenset(
     sql http https url json xml html css pdf csv kb mb gb tb hn faq diy ceo cto cfo saas ci cd
     pr qa it ar vr iot us usa uk eu un fast run new how why what now free open best top the and
     for not all with from
+    ssh tls usb pc id ip tts rl lte pii flop docx en de sf yc data time path call index min
+    native
     """.split()
 )
 """대문자로 써도 고유명이 아닌 약어·일반어(소문자). ARG-352.
 
 철자로는 이름처럼 보이지만 한국어 요약은 이런 말을 빼거나 풀어 쓴다. 필수로 걸면 멀쩡한
 요약이 계속 실패한다. 나라·기구 약어(US·UK·EU·UN)는 번역이 정당해서 넣었다.
-대문자라는 이유만으로는 빼지 않는다 — IBM·AWS 같은 진짜 이름은 지켜야 한다.
+목록은 ARG-330의 실제 실패 사건과 밀린 사건의 제목에서 모았다. 규칙이 아니라 **일부러
+목록**이다 — IBM·AWS·NVIDIA·CERN도 전부 대문자라, 대문자라는 이유만으로 빼면 지켜야 할
+진짜 이름까지 빠진다.
 """
 
 _EDGE_PUNCT_RE = re.compile(r"^\W+|\W+$")
@@ -233,6 +237,9 @@ _ACRONYM_SHAPE_RE = re.compile(r"[A-Z]+s?")
 _ORDINARY_WORD_RE = re.compile(r"[A-Za-z][a-z]{2,}|[Aa]s?|[Tt]o|[Ii]n|[Oo][fn]")
 """약어에 이어 붙는 일반 낱말(``Native``·``Judge``·``as``). 안쪽 대문자·숫자는 안 된다."""
 _JOINER_RE = re.compile(r"[-/]")
+_CONNECTIVES = frozenset({"a", "as", "to", "in", "of", "on"})
+_YC_BATCH_RE = re.compile(r"[SWFX]\d{2}")
+"""Y Combinator 기수 표시(``S26``·``W25``). ``YC`` 바로 뒤에서만 기수다."""
 
 
 def _is_listed_acronym(part: str) -> bool:
@@ -246,10 +253,15 @@ def _is_listed_acronym(part: str) -> bool:
 def _is_common_acronym(token: str) -> bool:
     """필수 이름이 될 수 없는 흔한 약어 낱말인가.
 
-    ``AI-Native``·``CI/CD``처럼 이은 낱말은 조각마다 약어 또는 일반 낱말이고 약어가
-    하나는 있어야 한다. 숫자가 있으면(``GPT-5``·``AI-2027``) 언제나 이름이다.
+    ``AI-Native``·``CI/CD``처럼 이은 낱말은 조각마다 약어 또는 일반 낱말이고, 약어가 앞에
+    서거나(``API-First``) 가운데 연결어가 있어야 한다(``Text-to-SQL``). 뒤에만 약어가 붙은
+    ``Meta-AI``·``Character-AI``는 이름이다. ``U.S.``처럼 글자마다 점을 찍은 꼴은 점을 떼고
+    본다. 숫자가 있으면(``GPT-5``·``AI-2027``) 언제나 이름이다.
     """
-    token = _POSSESSIVE_RE.sub("", _EDGE_PUNCT_RE.sub("", token))
+    token = _bare_token(token)
+    dotted = [piece for piece in token.split(".") if piece]
+    if len(dotted) > 1 and all(len(piece) == 1 for piece in dotted):
+        token = "".join(dotted)
     if any(c.isdigit() for c in token):
         return False
     if _is_listed_acronym(token):
@@ -258,8 +270,28 @@ def _is_common_acronym(token: str) -> bool:
     return (
         len(parts) > 1
         and all(_is_listed_acronym(p) or _ORDINARY_WORD_RE.fullmatch(p) for p in parts)
-        and any(_is_listed_acronym(p) for p in parts)
+        and (
+            _is_listed_acronym(parts[0])
+            or any(p.lower() in _CONNECTIVES for p in parts[1:-1])
+        )
     )
+
+
+def _bare_token(token: str) -> str:
+    """양끝 문장부호와 소유격을 벗긴다. ``U.S.'s``는 소유격 뒤에 점이 다시 남는다."""
+    token = _POSSESSIVE_RE.sub("", _EDGE_PUNCT_RE.sub("", token))
+    return _EDGE_PUNCT_RE.sub("", token)
+
+
+def _common_in_run(run: Sequence[str]) -> list[bool]:
+    """구간 속 낱말마다 흔한 약어인지. 기수 표시는 앞 낱말 ``YC``를 봐야 안다."""
+    return [
+        _is_common_acronym(token)
+        or bool(
+            i and _bare_token(run[i - 1]) == "YC" and _YC_BATCH_RE.fullmatch(_bare_token(token))
+        )
+        for i, token in enumerate(run)
+    ]
 
 
 def _count_as_word(needle: str, haystack: str) -> int:
@@ -321,7 +353,7 @@ def _name_core(name: str, evidence: str, titles: Sequence[str]) -> str | None:
         while end + 1 < len(tokens) and marked[end + 1]:
             end += 1
         run = tokens[start : end + 1]
-        common = [_is_common_acronym(token) for token in run]
+        common = _common_in_run(run)
         if all(common):
             return None
         first = common.index(False)

@@ -272,6 +272,54 @@ def test_transliterated_openai_still_fails():
     assert missing_names("오픈AI가 API를 냈다", required) == ["OpenAI"]
 
 
+@pytest.mark.parametrize("token", ["API-First", "Text-to-SQL"])
+def test_joined_word_led_by_acronym_or_holding_a_connective_is_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize("name", ["Meta-AI", "Open-AI", "Character-AI"])
+def test_hyphenated_product_ending_in_an_acronym_stays_required(name):
+    """뒤에 붙은 약어만으로는 일반어가 아니다 — 회사·제품 이름이 이 꼴이다."""
+    assert _required_from_title(name, f"Show {name} something") == [name]
+
+
+@pytest.mark.parametrize("token", ["U.S.", "U.K.", "U.S.A.", "U.S.'s"])
+def test_dotted_abbreviations_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    (
+        "SSH TLS USB PC ID IP TTS RL LTE PII FLOP DOCX EN DE SF YC DATA TIME PATH CALL "
+        "INDEX MIN NATIVE"
+    ).split(),
+)
+def test_acronyms_from_the_backlog_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize("batch", ["YC S26", "YC W25", "YC F26", "YC X25"])
+def test_yc_batch_tags_require_nothing(batch):
+    assert _required_from_title(batch, f"Launch HN: Traceforce ({batch})") == []
+
+
+def test_batch_shaped_token_without_yc_is_unchanged():
+    assert _required_from_title("Galaxy S26", "Galaxy S26 announced") == ["S26"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["IBM", "AWS", "NVIDIA", "AMD", "MCP", "LEGO", "CERN", "AT&T", "RISC-V", "GPT-OSS"],
+)
+def test_all_caps_real_names_stay_required(name):
+    assert _required_from_title(name, f"Show {name} something") == [name]
+
+
+def test_company_before_a_common_acronym_is_kept():
+    assert _required_from_title("AMD GPU", "AMD GPU roadmap") == ["AMD"]
+
+
 def test_per_doc_budget_splits_and_clamps():
     assert per_doc_budget(budget=60_000, n_docs=4, floor=1500, cap=6000) == 6000
     assert per_doc_budget(budget=60_000, n_docs=20, floor=1500, cap=6000) == 3000
