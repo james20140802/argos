@@ -41,11 +41,15 @@ class TestBaseMetadata:
             "push_subscriptions",
             "push_dispatches",
             "event_deep_analyses",
+            "event_relations",
+            "classification_reports",
+            "entity_pair_blocks",
+            "not_technology_pins",
         }
         assert expected == table_names
 
     def test_metadata_is_not_empty(self):
-        assert len(Base.metadata.tables) == 18
+        assert len(Base.metadata.tables) == 22
 
 
 # ──────────────────────────────────────────
