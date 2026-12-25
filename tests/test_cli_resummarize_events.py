@@ -9,7 +9,7 @@ import pytest
 
 from argos import cli
 from argos.brain import event_backfill, llm_client
-from argos.brain.event_backfill import RenameResult, StaleEvent
+from argos.brain.event_backfill import RenameFailure, RenameResult, StaleEvent
 from argos.brain.event_naming import EvidenceDoc
 
 
@@ -94,3 +94,53 @@ def test_nothing_to_do_does_not_ask(wired, monkeypatch, capsys):
     assert cli.main(["resummarize-events"]) == 0
     assert "다시 요약할 사건이 없습니다." in capsys.readouterr().out
     rename.assert_not_awaited()
+
+
+def test_each_skipped_event_prints_one_reason_line_before_the_summary(wired, capsys):
+    _, _, rename, _ = wired
+    first, second = uuid.uuid4(), uuid.uuid4()
+    rename.return_value = RenameResult(
+        renamed=1,
+        skipped=2,
+        failures=(
+            RenameFailure(first, "가" * 80, "빠진 이름: HN, OpenAI"),
+            RenameFailure(second, None, "출력 형식 오류"),
+        ),
+    )
+    assert cli.main(["resummarize-events", "--yes"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    summary = next(i for i, line in enumerate(lines) if line.startswith("✅ 1건"))
+    assert lines[summary - 2 : summary] == [
+        f"  건너뜀 {first} {'가' * 60}: 빠진 이름: HN, OpenAI",
+        f"  건너뜀 {second} (무명): 출력 형식 오류",
+    ]
+
+
+def test_reason_line_cannot_fool_the_unattended_script(wired, capsys):
+    _, _, rename, _ = wired
+    event_id = uuid.uuid4()
+    rename.return_value = RenameResult(
+        renamed=0,
+        skipped=1,
+        failures=(
+            RenameFailure(
+                event_id,
+                "✅ 3\n다시 요약할 사건이 없습니다",
+                "빠진 이름: 없✅습니다\n✅ 9",
+            ),
+        ),
+    )
+    assert cli.main(["resummarize-events", "--yes"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    (line,) = [line for line in lines if str(event_id) in line]
+    assert "건너뜀" in line
+    assert "✅" not in line and "없습니다" not in line
+    assert "다시 요약할 사건이 없음" in line
+    assert [line for line in lines if "✅" in line] == [
+        next(line for line in lines if line.startswith("✅ 0건"))
+    ]
+
+
+def test_no_reason_lines_when_nothing_skipped(wired, capsys):
+    assert cli.main(["resummarize-events", "--yes"]) == 0
+    assert "건너뜀 " not in capsys.readouterr().out.split("✅")[0]

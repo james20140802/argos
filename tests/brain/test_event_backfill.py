@@ -358,6 +358,43 @@ async def test_rename_counts_a_failed_generation_as_skipped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rename_collects_a_reason_per_skipped_event(monkeypatch):
+    from argos.brain import event_backfill
+    from argos.brain.event_naming import EvidenceDoc
+
+    events = [
+        event_backfill.StaleEvent(
+            event_id=uuid.uuid4(), docs=[EvidenceDoc(title="t")], title=title
+        )
+        for title in ("성공", "빠짐", "터짐", None)
+    ]
+
+    async def _apply(session, event_id, docs, *, failure_out=None, **kwargs):
+        if event_id == events[0].event_id:
+            return True
+        if event_id == events[1].event_id:
+            failure_out.append("빠진 이름: HN")
+            return False
+        if event_id == events[2].event_id:
+            raise ValueError("boom")
+        return False
+
+    monkeypatch.setattr(event_backfill, "apply_event_naming", _apply)
+    session = _session_without_db_neighbours()
+    session.commit = AsyncMock()
+
+    result = await event_backfill.rename_stale_events(session, events)
+
+    assert result.renamed == 1
+    assert result.skipped == len(result.failures) == 3
+    assert [(f.event_id, f.title, f.reason) for f in result.failures] == [
+        (events[1].event_id, "빠짐", "빠진 이름: HN"),
+        (events[2].event_id, "터짐", "처리 오류 (ValueError)"),
+        (events[3].event_id, None, "알 수 없는 이유"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_rename_forwards_the_snapshot_version_as_the_write_guard(monkeypatch):
     """스냅샷 시점의 행 버전이 apply_event_naming까지 그대로 간다 (ARG-274)."""
     from argos.brain import event_backfill
