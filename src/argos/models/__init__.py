@@ -5,6 +5,7 @@ from argos.models.entity import Entity, EventEntity
 from argos.models.entity_alias import EntityAlias
 from argos.models.event_deep_analysis import DeepAnalysisStatus, EventDeepAnalysis
 from argos.models.event_document import EventDocument
+from argos.models.event_relation import EventRelation, RelationVerdict
 from argos.models.feed_event import FeedEvent
 from argos.models.push import PushDispatch, PushSubscription
 from argos.models.role_assignment import RoleAssignment
@@ -26,9 +27,11 @@ __all__ = [
     "EventDeepAnalysis",
     "EventEntity",
     "EventDocument",
+    "EventRelation",
     "FeedEvent",
     "PushDispatch",
     "PushSubscription",
+    "RelationVerdict",
     "RoleAssignment",
     "RoleBranch",
     "TechEvent",
