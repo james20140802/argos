@@ -7,8 +7,8 @@
 """
 from __future__ import annotations
 
+import json
 import logging
-import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from argos.brain import event_relation_store, llm_client
 from argos.brain import event_relation_verdict_store as store
 from argos.brain._language import language_directive
+from argos.brain.event_detail_schema import clean_raw
 from argos.brain.event_relation_candidates import eligible_pairs, in_band
 from argos.brain.ollama_client import OllamaInfraError
 from argos.config import settings
@@ -54,8 +55,9 @@ Date: {later_date}
 Title: {later_title}
 Summary: {later_summary}
 
-On the first line answer with exactly one word, SEQUEL or UNRELATED. Then give the \
-reason in one sentence. Keep the verdict word in English."""
+Answer with exactly one JSON object and nothing else:
+{{"verdict": "...", "reason": "..."}}
+"verdict" is SEQUEL or UNRELATED, kept in English. "reason" is one sentence."""
 
 
 def _squash(text: str) -> str:
@@ -77,40 +79,43 @@ def build_prompt(
     return prompt + language_directive(language)
 
 
-_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_MARKUP = '*`"#'
-_PREFIX = re.compile(r'(?:answer|verdict)[\s*`"#]*:[\s*`"#]*', re.IGNORECASE)
-# 뒤에 글자가 붙으면 낱말이 아니다 — "SEQUEL이 아니다"를 이어짐으로 읽지 않는다.
-_VERDICT = re.compile(r"(SEQUEL|UNRELATED)(?![\w'])", re.IGNORECASE)
-_NEGATION = re.compile(r"(?:no|not)(?![a-z])|아니|아님", re.IGNORECASE)
-_SEPARATORS = " \t\r\n:-–—.,*`"
 _WORDS = {"SEQUEL": RelationVerdict.FOLLOWS, "UNRELATED": RelationVerdict.NOT_FOLLOWS}
 
 
+def response_schema() -> dict:
+    """Ollama ``format``에 넘길 JSON schema. 최종 검증은 :func:`parse_answer`가 한다."""
+    return {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": list(_WORDS)},
+            "reason": {"type": "string"},
+        },
+        "required": ["verdict", "reason"],
+    }
+
+
 def parse_answer(text: str) -> tuple[RelationVerdict, str] | None:
-    """``(판정, 근거)``. 조금이라도 모호하면 None(= 아무것도 저장하지 않는다)."""
-    body = _THINK_BLOCK.sub("", text or "").strip().lstrip(_MARKUP + " \t\r\n")
-    prefix = _PREFIX.match(body)
-    if prefix:
-        body = body[prefix.end():]
-    match = _VERDICT.match(body)
-    if match is None:
+    """``(판정, 근거)``. JSON 객체 하나가 아니면 None(= 아무것도 저장하지 않는다).
+
+    자유 글은 읽지 않는다 — 부정 표현("SEQUEL 이 아니다")을 규칙으로 다 거를 수 없어
+    "이어지지 않음"이 이어짐으로 저장된다. 남는 한계: 칸에는 SEQUEL을 넣고 근거에서
+    스스로 뒤집는 답은 오독이 아니라 모델의 판정으로 받는다.
+    """
+    try:
+        # 앞뒤에 글이 붙거나 객체가 둘이면 여기서 실패한다.
+        payload = json.loads(clean_raw(text or ""))
+    except ValueError:
         return None
-    word = match.group(1).upper()
-    rest = body[match.end():]
-    other = "UNRELATED" if word == "SEQUEL" else "SEQUEL"
-    if re.search(rf"(?<![a-z]){other}(?![a-z])", rest, re.IGNORECASE):
+    if not isinstance(payload, dict):
         return None
-    rest = rest.lstrip(_MARKUP + " \t\r\n")
-    if rest.startswith("?"):
+    word, reason = payload.get("verdict"), payload.get("reason")
+    if not isinstance(word, str) or not isinstance(reason, str):
         return None
-    rest = rest.lstrip(_SEPARATORS)
-    if _NEGATION.match(rest):
+    verdict = _WORDS.get(word.strip().upper())
+    reason = _squash(reason)[:REASON_CHARS]
+    if verdict is None or not reason:
         return None
-    reason = _squash(rest)[:REASON_CHARS]
-    if not any(char.isalnum() for char in reason):
-        return None
-    return _WORDS[word], reason
+    return verdict, reason
 
 
 @dataclass(frozen=True)
@@ -188,9 +193,10 @@ async def judge_relations(
     failure: str | None = None
     attempted = False
     try:
+        if picked and client is None:
+            client = llm_client.get_llm_client()
         for pair in picked:
             from_id, to_id = pair.earlier.event_id, pair.later.event_id
-            client = client or llm_client.get_llm_client()
             prompt = build_prompt(texts[from_id], texts[to_id], language=language)
             attempted = True
             answer = await client.query(
@@ -201,6 +207,7 @@ async def judge_relations(
                 think=False,
                 exclusive=True,  # 짝 확인 모델 등이 남아 있으면 먼저 내린다
                 unload_after=False,
+                format=response_schema(),
             )
             asked += 1
             parsed = parse_answer(answer)

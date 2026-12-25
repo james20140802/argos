@@ -45,13 +45,21 @@ def _require_db():
 
 async def _cleanup(factory) -> None:
     async with factory() as session:
-        # 툼스톤의 self-FK가 RESTRICT라 흡수된 쪽을 먼저 지운다.
-        await session.execute(
-            delete(TechEvent).where(
-                TechEvent.title.like(_TITLE_LIKE), TechEvent.merged_into_id.is_not(None)
+        # 제목을 바꾸는 테스트가 중간에 죽어도 지워지게, 심은 문서를 가진 사건의
+        # id를 먼저 모은다.
+        ids = list(
+            await session.scalars(
+                select(EventDocument.event_id)
+                .join(TechItem, TechItem.id == EventDocument.tech_item_id)
+                .where(TechItem.source_url.like(f"{_URL_PREFIX}%"))
             )
         )
-        await session.execute(delete(TechEvent).where(TechEvent.title.like(_TITLE_LIKE)))
+        mine = or_(TechEvent.id.in_(ids), TechEvent.title.like(_TITLE_LIKE))
+        # 툼스톤의 self-FK가 RESTRICT라 흡수된 쪽을 먼저 지운다.
+        await session.execute(
+            delete(TechEvent).where(mine, TechEvent.merged_into_id.is_not(None))
+        )
+        await session.execute(delete(TechEvent).where(mine))
         await session.execute(
             delete(TechItem).where(TechItem.source_url.like(f"{_URL_PREFIX}%"))
         )
@@ -186,9 +194,6 @@ async def test_load_event_texts_skips_unnamed_and_merged(session_factory):
         assert await store.relation_table_exists(session)
         texts = await store.load_event_texts(session, ids)
         members = await store.load_member_ids(session, ids)
-        # 제목을 None으로 만든 행은 접두 삭제에 안 걸리므로 되돌린다.
-        (await session.get(TechEvent, untitled)).title = "ARG-342 relation event 2"
-        await session.commit()
 
     assert texts == {
         named: store.EventText("ARG-342 relation event 0", "summary 0", "2031-01-01")
@@ -203,7 +208,7 @@ class _Client:
 
     async def query(self, model_role, prompt, **kwargs):
         self.queries += 1
-        return "SEQUEL\n이어진 전개다."
+        return '{"verdict": "SEQUEL", "reason": "이어진 전개다."}'
 
     async def unload(self, model_role):
         self.unloads += 1

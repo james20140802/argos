@@ -1,6 +1,7 @@
 """이어진 사건 판정 — 프롬프트·응답 읽기·오케스트레이션·보고 문구 (ARG-342). DB·Ollama 없음."""
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -18,13 +19,18 @@ NOT_FOLLOWS = RelationVerdict.NOT_FOLLOWS
 BASE = datetime(2026, 9, 1, tzinfo=timezone.utc)
 
 
+def _answer(verdict: str, reason: str) -> str:
+    return json.dumps({"verdict": verdict, "reason": reason}, ensure_ascii=False)
+
+
 @pytest.mark.parametrize(
     "text, verdict, reason",
     [
-        ("SEQUEL\n인수가 승인됐다.", FOLLOWS, "인수가 승인됐다."),
-        ("**UNRELATED** - 다른 제품이다.", NOT_FOLLOWS, "다른 제품이다."),
-        ("<think>SEQUEL?</think>unrelated: 회사만 같다.", NOT_FOLLOWS, "회사만 같다."),
-        ("**Answer:** SEQUEL — 판결이   나왔다.\n", FOLLOWS, "판결이 나왔다."),
+        (_answer("SEQUEL", "인수가 승인됐다."), FOLLOWS, "인수가 승인됐다."),
+        (_answer("UNRELATED", "다른 제품이다."), NOT_FOLLOWS, "다른 제품이다."),
+        (_answer(" unrelated ", "회사만  \n 같다."), NOT_FOLLOWS, "회사만 같다."),
+        ("```json\n" + _answer("SEQUEL", "판결이 나왔다.") + "\n```", FOLLOWS, "판결이 나왔다."),
+        ("<think>UNRELATED?</think>\n" + _answer("Sequel", "출시됐다."), FOLLOWS, "출시됐다."),
     ],
 )
 def test_parse_answer_reads_verdict_and_reason(text, verdict, reason):
@@ -34,8 +40,14 @@ def test_parse_answer_reads_verdict_and_reason(text, verdict, reason):
 @pytest.mark.parametrize(
     "text",
     [
+        "SEQUEL 이 아니다",
+        "SEQUEL (not really, same company only)",
+        "SEQUEL - This is not a sequel.",
+        "SEQUEL\n이어지지 않는다.",
+        "SEQUEL: false, different products",
         "",
         "SEQUEL",
+        "SEQUEL\n인수가 승인됐다.",
         "NOT SEQUEL: x",
         "not a sequel",
         "SEQUEL? No, 다르다",
@@ -46,6 +58,17 @@ def test_parse_answer_reads_verdict_and_reason(text, verdict, reason):
         "SEQUEL: not really",
         "SEQUEL이 아니다. 다른 일이다.",
         "SEQUEL 아님. 다른 일이다.",
+        _answer("NOT SEQUEL", "x"),
+        _answer("SEQUEL or UNRELATED", "x"),
+        _answer("SEQUEL", "  "),
+        '{"verdict": "SEQUEL"}',
+        '{"reason": "x"}',
+        '{"verdict": true, "reason": "x"}',
+        '{"verdict": "SEQUEL", "reason": ["x"]}',
+        "[" + _answer("SEQUEL", "x") + "]",
+        _answer("SEQUEL", "x") + _answer("UNRELATED", "y"),
+        _answer("SEQUEL", "x") + "\nActually it is not.",
+        "Answer: " + _answer("SEQUEL", "x"),
     ],
 )
 def test_parse_answer_rejects_unreadable(text):
@@ -53,7 +76,18 @@ def test_parse_answer_rejects_unreadable(text):
 
 
 def test_parse_answer_clips_long_reason():
-    assert len(judge.parse_answer("SEQUEL " + "가" * 900)[1]) == 500
+    assert len(judge.parse_answer(_answer("SEQUEL", "가" * 900))[1]) == 500
+
+
+def test_response_schema_requires_enum_verdict_and_reason():
+    schema = judge.response_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["verdict", "reason"]
+    assert schema["properties"]["verdict"] == {
+        "type": "string",
+        "enum": ["SEQUEL", "UNRELATED"],
+    }
+    assert schema["properties"]["reason"] == {"type": "string"}
 
 
 def test_prompt_contains_both_titles_summaries_dates_and_survives_braces():
@@ -66,6 +100,7 @@ def test_prompt_contains_both_titles_summaries_dates_and_survives_braces():
         assert part in prompt
     assert "x" * 601 not in prompt
     assert "SEQUEL" in prompt and "UNRELATED" in prompt
+    assert '{"verdict": "...", "reason": "..."}' in prompt
     assert "Korean" in prompt
 
 
@@ -88,7 +123,7 @@ def _at(similarity: float) -> tuple[float, float]:
 
 
 class _Client:
-    def __init__(self, answers=None, default="SEQUEL\n이어진다."):
+    def __init__(self, answers=None, default=_answer("SEQUEL", "이어진다.")):
         self.answers = list(answers or [])
         self.default = default
         self.queries: list[tuple[str, str, dict]] = []
@@ -256,7 +291,7 @@ async def test_saved_row_carries_verdict_reason_model_version_and_sha(world):
 
     world.events = _five_pairs()[:2]
 
-    report = await world.run(_Client(["UNRELATED\n회사만 같다."]))
+    report = await world.run(_Client([_answer("UNRELATED", "회사만 같다.")]))
 
     (row,) = world.saved
     assert row["verdict"] is NOT_FOLLOWS
@@ -271,7 +306,7 @@ async def test_saved_row_carries_verdict_reason_model_version_and_sha(world):
 
 async def test_infra_error_stops_keeps_saved_and_unloads(world):
     world.events = _five_pairs()
-    client = _Client(["SEQUEL\n이어진다.", OllamaInfraError("down")])
+    client = _Client([_answer("SEQUEL", "이어진다."), OllamaInfraError("down")])
 
     report = await world.run(client)
 
@@ -318,6 +353,26 @@ async def test_missing_table_reads_nothing_and_never_calls_model(world):
     assert client.queries == [] and client.unloads == []
 
 
+async def test_client_is_created_once_and_only_when_asking(world, monkeypatch):
+    from argos.brain import llm_client
+
+    created: list[_Client] = []
+
+    def _factory():
+        created.append(_Client())
+        return created[-1]
+
+    monkeypatch.setattr(llm_client, "get_llm_client", _factory)
+
+    await world.run(None)
+    assert created == []
+
+    world.events = _five_pairs()
+    await world.run(None)
+    assert len(created) == 1
+    assert len(created[0].queries) == 5
+
+
 async def test_no_pairs_never_touches_model(world):
     client = _Client()
 
@@ -341,6 +396,7 @@ async def test_queries_are_exclusive_small_role(world):
         "think": False,
         "exclusive": True,
         "unload_after": False,
+        "format": judge.response_schema(),
     }
 
 
