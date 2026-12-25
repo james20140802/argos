@@ -439,3 +439,47 @@ async def test_branch_excludes_alias_and_insufficient_entities() -> None:
         assert ns.alias.id not in ids
         assert ns.insufficient.id not in ids
         assert ids == [ns.alpha.id, ns.zed.id]
+
+
+# --------------------------------------------------------------------- #
+# ARG-346: 신고 갈래 선택 목록
+# --------------------------------------------------------------------- #
+
+
+async def test_branch_choices_order_and_skip_top_without_children() -> None:
+    from argos.models.role_branch import RoleBranch
+    from argos.web.services.technology import fetch_branch_choices
+
+    async with _branch_seed() as (Session, ns):
+        async with Session() as s:
+            empty = RoleBranch(name=f"빈 위 {ns.sfx}", description="x", position=0)
+            late = RoleBranch(name=f"0번 갈래 {ns.sfx}", description="x", parent_id=ns.top, position=5)
+            s.add_all([empty, late])
+            await s.commit()
+            try:
+                groups = await fetch_branch_choices(s)
+            finally:
+                for obj in (empty, late):
+                    await s.delete(obj)
+                await s.commit()
+        mine = [g for g in groups if g.parent.id == ns.top]
+        assert len(mine) == 1
+        assert [c.id for c in mine[0].children] == [ns.a, ns.b, late.id]  # position, name 순
+        assert empty.id not in {g.parent.id for g in groups}
+
+
+async def test_current_choice_distinguishes_reported_none() -> None:
+    from sqlalchemy import update
+
+    from argos.models.role_assignment import RoleAssignment
+    from argos.web.services.technology import fetch_current_choice
+
+    async with _branch_seed() as (Session, ns):
+        async with Session() as s:
+            assert await fetch_current_choice(s, ns.zed.id) == str(ns.a)
+            where = RoleAssignment.entity_id == ns.zed.id
+            await s.execute(update(RoleAssignment).where(where).values(branch_id=None, unclassified_reason="ReportedNone"))
+            assert await fetch_current_choice(s, ns.zed.id) == "none"
+            await s.execute(update(RoleAssignment).where(where).values(unclassified_reason="NoEvidence"))
+            assert await fetch_current_choice(s, ns.zed.id) is None
+            assert await fetch_current_choice(s, uuid.uuid4()) is None

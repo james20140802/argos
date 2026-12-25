@@ -25,6 +25,8 @@ ROLE_BRANCH_ALLOWED = {
     "web/services/technology.py",
     # ARG-327: 비슷한 역할 조회가 갈래를 읽기만 한다.
     "web/services/similar.py",
+    # ARG-346: 신고가 고른 갈래의 이름·깊이를 확인하려고 읽기만 한다.
+    "services/classification_report.py",
 }
 
 

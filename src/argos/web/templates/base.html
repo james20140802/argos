@@ -94,6 +94,7 @@
      sw.js's APP_SHELL on purpose — a plain runtime network load is enough and
      avoids bumping CACHE_VERSION here (see sw.js comment). #}
   <script src="/static/js/feed-events.js?v={{ asset_v | default('dev') }}" defer></script>
+  <script src="/static/js/report-menu.js?v={{ asset_v | default('dev') }}" defer></script>
   <script src="/static/js/instant-nav.js?v={{ asset_v | default('dev') }}" defer></script>
 </body>
 </html>
