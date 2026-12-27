@@ -14,8 +14,9 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import delete, func, select, text, update
@@ -29,7 +30,9 @@ from argos.brain.taxonomy import Tree, iter_branches
 from argos.brain.taxonomy_draft import extract_sentences
 from argos.brain.tech_classify import (
     AssignPlan,
+    AssignmentWrite,
     ExistingProfile,
+    ProfileWrite,
     ScreenSignals,
     TargetInput,
     UnclassifiedReason,
@@ -96,12 +99,15 @@ def select_targets(
     all_names: bool = False,
     limit: int | None = None,
 ) -> list[tuple[NameRow, bool]]:
-    """(대상, 설명 필요 여부) 목록. 문서 많은 순. 순수 함수.
+    """(대상, 설명 필요 여부) 목록. 순수 함수.
 
     - 문서 수 < ``min_documents``와 ``Manual`` 배정은 대상이 아니다.
     - 하루 배치: 새 이름(설명 없음), 문서가 늘어 다시 설명할 이름, 설명은 있는데
-      배정 행이 없는 기술(갈래가 지워진 경우)만.
+      배정 행이 없는 기술(갈래가 지워진 경우)만. 새 이름·배정만 할 이름이 앞, 다시
+      설명할 이름이 뒤(각각 문서 많은 순). ``limit``이 있으면 앞쪽 몫을
+      ``new_name_share``만큼 두고, 한쪽이 모자란 자리는 다른 쪽이 쓴다.
     - ``all_names``(소급): 위 조건 없이 전부 다시 배정한다(설명은 필요할 때만).
+      문서 많은 순.
     """
     out: list[tuple[NameRow, bool]] = []
     for row in rows:
@@ -122,7 +128,87 @@ def select_targets(
         ):
             out.append((row, False))
     out.sort(key=lambda rd: (-rd[0].doc_count, rd[0].key))
-    return out if limit is None else out[:limit]
+    if all_names:
+        return out if limit is None else out[:limit]
+    fresh = [rd for rd in out if target_group(*rd) != TargetGroup.REFINE]
+    refine = [rd for rd in out if target_group(*rd) == TargetGroup.REFINE]
+    if limit is None:
+        return fresh + refine
+    quota = round(limit * cfg.new_name_share)
+    if cfg.new_name_share > 0:
+        quota = max(1, quota)
+    n_refine = min(len(refine), limit - min(len(fresh), quota))
+    return fresh[: limit - n_refine] + refine[:n_refine]
+
+
+class TargetGroup(str, Enum):
+    """대상이 된 까닭 — CLI의 처리·대기 개수에 쓴다."""
+
+    NEW = "New"  # 설명한 적 없음
+    UNASSIGNED = "Unassigned"  # 설명은 있고 배정 행이 없음
+    REFINE = "Refine"  # 문서가 늘어 다시 설명
+    REASSIGN = "Reassign"  # 설명은 두고 다시 배정(--all·--name)
+
+
+def target_group(row: NameRow, describe: bool) -> TargetGroup:
+    if row.profile is None:
+        return TargetGroup.NEW
+    if describe:
+        return TargetGroup.REFINE
+    if row.assignment_source is None:
+        return TargetGroup.UNASSIGNED
+    return TargetGroup.REASSIGN
+
+
+def count_groups(targets: Iterable[tuple[NameRow, bool]]) -> Counter[TargetGroup]:
+    return Counter(target_group(row, describe) for row, describe in targets)
+
+
+def rows_after(rows: Iterable[NameRow], plan: AssignPlan) -> list[NameRow]:
+    """``write_plan(plan)`` 뒤에 ``load_name_rows``가 돌려줄 상태. 순수 함수."""
+    profiles = {p.entity_id: p for p in plan.profiles}
+    assignments = {a.entity_id: a for a in plan.assignments}
+    unassigned = {eid for eid, _display in plan.unassign}
+    out: list[NameRow] = []
+    for row in rows:
+        if row.assignment_source == AssignmentSource.MANUAL:
+            out.append(row)
+            continue
+        eid = row.entity_id
+        write = assignments.get(eid)
+        source = row.assignment_source if write is None else AssignmentSource.AUTO
+        if eid in unassigned:
+            source = None
+        profile = row.profile
+        if eid in profiles:
+            profile = _written_profile(profile, profiles[eid], write)
+        out.append(replace(row, profile=profile, assignment_source=source))
+    return out
+
+
+def _written_profile(
+    old: ExistingProfile | None, new: ProfileWrite, write: AssignmentWrite | None
+) -> ExistingProfile | None:
+    if new.keep_existing:
+        return old and replace(old, described_doc_count=new.described_doc_count)
+    # 뜻 여러 개 여부는 ``_existing``처럼 배정 행에서 온다(행을 안 쓰면 기존 것).
+    if write is not None:
+        ambiguous = write.unclassified_reason == UnclassifiedReason.AMBIGUOUS
+        meanings = tuple(write.evidence.get("meanings") or ())
+    else:
+        ambiguous = old is not None and old.ambiguous
+        meanings = old.meanings if old is not None else ()
+    ambiguous = ambiguous and new.verdict == TechVerdict.INSUFFICIENT
+    return ExistingProfile(
+        verdict=new.verdict,
+        not_tech_reason=new.not_tech_reason,
+        kind=new.kind,
+        description=new.description,
+        role_en=new.role_en,
+        described_doc_count=new.described_doc_count,
+        ambiguous=ambiguous,
+        meanings=meanings if ambiguous else (),
+    )
 
 
 # --------------------------------------------------------------------- #

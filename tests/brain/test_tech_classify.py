@@ -17,8 +17,10 @@ from argos.brain.tech_classify import (
     size_suggestions,
     unclassified_label,
 )
+from argos.brain.tech_classify_store import NameRow, select_targets
 from argos.brain.tech_evidence import Neighbor
 from argos.config import TaxonomyConfig
+from argos.models.role_assignment import AssignmentSource
 from argos.models.technology_profile import NotTechReason, TechVerdict
 
 CFG = TaxonomyConfig()
@@ -139,7 +141,6 @@ async def test_minus_one_means_unclassified():
 async def test_describe_infra_failure_writes_nothing_and_is_retried(failure):
     """설명 LLM 일시 장애는 '근거 부족'이 아니다 — 프로필·배정을 쓰지 않아 기존 행이
     보존되고(설명·described_doc_count 미전진) 다음 실행에서 다시 대상이 된다."""
-    from argos.brain.tech_classify_store import NameRow, select_targets
 
     llm = FakeLLM(describe={"Foo": failure, "Bar": TECH}, assign={"Bar": {"leaf_index": 0}})
     ex = ExistingProfile(TechVerdict.TECHNOLOGY, None, "agent", "기존 정상 설명", "Old role.", 4)
@@ -164,7 +165,35 @@ async def test_assign_infra_failure_does_not_overwrite_existing_assignment(failu
     plan = await build_plan([target("Foo")], LEAVES, llm, CFG, current={"foo": CODING.path})
     assert plan.assignments == ()  # 기존 Auto 배정을 미분류로 덮어쓰지 않는다
     assert plan.skipped == (("Foo", "assign"),)
-    assert [p.key for p in plan.profiles] == ["foo"]  # 설명은 성공했으니 저장
+    assert plan.skipped_keys == ("foo",)
+    assert [p.key for p in plan.profiles] == ["foo"]  # 새 이름은 설명이 성공했으니 저장
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing, answer, current",
+    [
+        (ExistingProfile(TechVerdict.TECHNOLOGY, None, "k", "옛 설명", "r", 2), TECH, CODING.path),
+        # 뜻이 여러 개였던 이름이 다시 설명에서는 그냥 근거 부족 — 증거가 있어 배정을 묻는다.
+        (
+            ExistingProfile(TechVerdict.INSUFFICIENT, None, None, None, None, 2,
+                            ambiguous=True, meanings=("a", "b")),
+            {**TECH, "enough": False},
+            None,
+        ),
+    ],
+)
+async def test_redescribed_name_whose_assign_fails_is_retried(existing, answer, current):
+    """설명(늘어난 문서 수 포함)만 저장하면 갈래가 안 바뀐 채 다시는 고르지 않는다."""
+    llm = FakeLLM(describe={"Foo": answer}, assign={"Foo": ConnectionError("down")})
+    t = target("Foo", existing=existing, neighbors=[Neighbor("git", 2, ())])
+    plan = await build_plan([t], LEAVES, llm, CFG, current={"foo": current})
+    assert plan.profiles == () and plan.assignments == ()
+    assert plan.skipped == (("Foo", "assign"),)
+    assert plan.skipped_keys == ("foo",)
+    assert plan.is_empty  # 기존 행과 문서 수가 그대로 남는다
+    row = NameRow("id-foo", "foo", "Foo", t.doc_count, existing, AssignmentSource.AUTO)
+    assert [r.key for r, _d in select_targets([row], CFG)] == ["foo"]
 
 
 @pytest.mark.asyncio

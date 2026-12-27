@@ -307,3 +307,90 @@ async def test_kept_description_round_trip(factory):
         ) == branch
         rows = [r for r in await store.load_name_rows(session) if r.key == "zzclscode"]
         assert store.select_targets(rows, CFG) == []
+
+
+class MixedLLM:
+    """이름마다 다른 결과 — 새 배정·유지·뜻 여러 개·기술 아님·설명/배정 실패."""
+
+    DESCRIBE = {
+        "new": {"is_technology": True, "enough": True, "kind": "agent", "one_liner": "Codes.",
+                "description_ko": "코딩 에이전트"},
+        "kept": {"is_technology": True, "enough": False},
+        "ambiguous": [{"is_technology": True, "kind": "tool"}, {"is_technology": True, "kind": "gpu"}],
+        "nottech": {"is_technology": False, "not_tech_kind": "company"},
+        "describefail": "not json",
+        "assignfail": {"is_technology": True, "enough": True, "kind": "agent", "one_liner": "Codes.",
+                       "description_ko": "코딩 에이전트"},
+        "redescribefail": {"is_technology": True, "enough": True, "kind": "agent",
+                           "one_liner": "New.", "description_ko": "새 설명"},
+    }
+
+    async def query(self, role, prompt, **kw):
+        if prompt.startswith("Below are sentences"):
+            name = prompt.split('mention "', 1)[1].split('"', 1)[0]
+            answer = self.DESCRIBE[name.lower().removeprefix("zzclsm")]
+            return answer if isinstance(answer, str) else json.dumps(answer)
+        name = prompt.split("Technology: ", 1)[1].split("\n", 1)[0].lower()
+        if name.endswith("fail"):
+            raise ConnectionError("down")
+        return json.dumps({"leaf_index": 0, "reason": "peer"})
+
+
+async def test_rows_after_matches_the_database_after_writing(factory):
+    names = [*MixedLLM.DESCRIBE, "manual"]
+    have_profile = {"kept", "nottech", "redescribefail", "manual"}
+    async with factory() as session:
+        await apply_plan(session, plan_apply(None, tx.SPIKE_SEED))
+        tree = await load_confirmed(session)
+        branch = uuid.UUID(leaves_of(tree)[0].branch_id)
+        ids = {n: uuid.uuid4() for n in names}
+        for n, eid in ids.items():
+            session.add(Entity(id=eid, name=f"Zzclsm{n}", normalized_key=f"zzclsm{n}"))
+        items = []
+        for i in range(3):
+            item = TechItem(
+                id=uuid.uuid4(), title=f"ARG-356 {i}", source_url=f"{_URL_PREFIX}m{i}",
+                raw_content=" ".join(f"Zzclsm{n} does thing {i} for developers." for n in names),
+                category=CategoryType.ALPHA,
+            )
+            session.add(item)
+            items.append(item.id)
+        await session.flush()
+        for n, eid in ids.items():
+            for it in items:
+                session.add(DocumentEntity(id=uuid.uuid4(), tech_item_id=it, entity_id=eid))
+            if n in have_profile:
+                session.add(TechnologyProfile(
+                    entity_id=eid, verdict=TechVerdict.TECHNOLOGY, kind="agent",
+                    description="기존 설명", role_en="Old.", described_doc_count=1, model="old",
+                ))
+                session.add(RoleAssignment(
+                    entity_id=eid, branch_id=branch, evidence={},
+                    source=AssignmentSource.MANUAL if n == "manual" else AssignmentSource.AUTO,
+                ))
+        await session.commit()
+
+    def mine(rows):
+        return sorted((r for r in rows if r.key.startswith("zzclsm")), key=lambda r: r.key)
+
+    async with factory() as session:
+        rows = mine(await store.load_name_rows(session))
+        selected = store.select_targets(rows, CFG)
+        assert len(selected) == len(names) - 1  # Manual 제외
+        inputs = await store.build_inputs(session, selected, CFG, all_rows=rows)
+        plan = await build_plan(inputs, leaves_of(tree), MixedLLM(), CFG,
+                                current=await store.current_assignments(session, tree))
+        assert sorted(plan.skipped_keys) == [
+            "zzclsmassignfail", "zzclsmdescribefail", "zzclsmredescribefail"
+        ]
+        assert [d for d, _why in plan.kept] == ["Zzclsmkept"]
+        expected = store.rows_after(rows, plan)
+        await store.write_plan(session, plan)
+        await session.commit()
+
+    async with factory() as session:
+        got = mine(await store.load_name_rows(session))
+    assert got == expected
+    assert [r.key for r, _d in store.select_targets(got, CFG)] == [
+        "zzclsmassignfail", "zzclsmdescribefail", "zzclsmredescribefail"
+    ]

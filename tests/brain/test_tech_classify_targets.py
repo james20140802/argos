@@ -1,8 +1,26 @@
 """배정 대상 고르기 (ARG-313) — 순수 함수, DB 불필요."""
 from __future__ import annotations
 
-from argos.brain.tech_classify import ExistingProfile
-from argos.brain.tech_classify_store import NameRow, needs_refine, select_targets
+import uuid
+from collections import Counter
+
+import pytest
+
+from argos.brain.tech_classify import (
+    AssignmentWrite,
+    AssignPlan,
+    ExistingProfile,
+    ProfileWrite,
+)
+from argos.brain.tech_classify_store import (
+    NameRow,
+    TargetGroup,
+    count_groups,
+    needs_refine,
+    rows_after,
+    select_targets,
+    target_group,
+)
 from argos.config import TaxonomyConfig
 from argos.models.role_assignment import AssignmentSource
 from argos.models.technology_profile import TechVerdict
@@ -29,7 +47,7 @@ def test_daily_batch_picks_new_and_refine_and_orphans_only():
         row("nottech", 5, prof(TechVerdict.NOT_TECHNOLOGY, 4), None),
     ]
     got = [(r.key, d) for r, d in select_targets(rows, CFG)]
-    assert got == [("grown", True), ("orphan", False), ("new", True)]
+    assert got == [("orphan", False), ("new", True), ("grown", True)]
 
 
 def test_all_reassigns_everything_except_manual_and_rare_names():
@@ -54,3 +72,123 @@ def test_refine_rule_ratio_or_absolute_growth():
     assert not needs_refine(row("a", 5, prof(described=4)), CFG)
     assert needs_refine(row("a", 8, prof(described=4)), CFG)  # 2배
     assert needs_refine(row("a", 25, prof(described=20)), CFG)  # +5
+
+
+def _new(n, docs=2):
+    return [row(f"new{i:02d}", docs) for i in range(n)]
+
+
+def _refine(n, docs=500):
+    return [row(f"ref{i:02d}", docs, prof(described=4), AssignmentSource.AUTO) for i in range(n)]
+
+
+def _groups(rows, limit, cfg=CFG):
+    return [target_group(r, d) for r, d in select_targets(rows, cfg, limit=limit)]
+
+
+@pytest.mark.parametrize(
+    "new, refine, limit, share, want_new, want_refine",
+    [
+        (50, 50, 40, 0.8, 32, 8),  # 문서 500개짜리 다시 설명이 많아도 새 이름이 먼저
+        (3, 50, 40, 0.8, 3, 37),  # 남는 자리는 다시 설명에
+        (50, 2, 40, 0.8, 38, 2),  # 남는 자리는 새 이름에
+        (50, 50, 1, 0.8, 1, 0),
+        (0, 50, 1, 0.8, 0, 1),
+        (50, 50, 40, 0.5, 20, 20),
+        (50, 50, 40, 1.0, 40, 0),
+        (50, 50, 1, 0.1, 1, 0),  # share > 0이면 최소 1
+        (50, 50, 40, 0.0, 0, 40),
+    ],
+)
+def test_daily_limit_reserves_a_share_for_new_names(new, refine, limit, share, want_new, want_refine):
+    cfg = TaxonomyConfig(new_name_share=share)
+    got = _groups([*_refine(refine), *_new(new)], limit, cfg)
+    assert got == [TargetGroup.NEW] * want_new + [TargetGroup.REFINE] * want_refine
+
+
+def test_unassigned_counts_toward_the_new_name_quota():
+    orphan = row("orphan", 2, prof(described=2), None)
+    got = [r.key for r, _d in select_targets([*_refine(5), orphan], CFG, limit=2)]
+    assert got == ["orphan", "ref00"]
+
+
+def test_all_with_limit_keeps_pure_document_order():
+    rows = [*_new(2), *_refine(2), row("manual", 900, None, AssignmentSource.MANUAL)]
+    got = [r.key for r, _d in select_targets(rows, CFG, all_names=True, limit=3)]
+    assert got == ["ref00", "ref01", "new00"]
+
+
+def test_target_group_and_counts():
+    targets = [
+        (row("a", 3), True),
+        (row("b", 9, prof(described=4), AssignmentSource.AUTO), True),
+        (row("c", 4, prof(described=4), None), False),
+        (row("d", 4, prof(described=4), AssignmentSource.AUTO), False),
+    ]
+    assert [target_group(r, d) for r, d in targets] == [
+        TargetGroup.NEW, TargetGroup.REFINE, TargetGroup.UNASSIGNED, TargetGroup.REASSIGN,
+    ]
+    assert count_groups(targets) == Counter(dict.fromkeys(TargetGroup, 1))
+
+
+def _profile(eid, verdict=TechVerdict.TECHNOLOGY, **kw):
+    return ProfileWrite(eid, eid, eid, verdict, described_doc_count=3, **kw)
+
+
+def _assignment(eid, branch="b", reason=None, evidence=None):
+    return AssignmentWrite(eid, eid, eid, branch, None, reason, evidence or {})
+
+
+def _after(rows, **kw):
+    return rows_after(rows, AssignPlan(run_id=uuid.uuid4(), **kw))
+
+
+def _pending(rows):
+    return {r.key: target_group(r, d) for r, d in select_targets(rows, CFG)}
+
+
+def test_rows_after_assigned_names_are_no_longer_pending():
+    after = _after([row("a", 3)], profiles=(_profile("a"),), assignments=(_assignment("a"),))
+    assert _pending(after) == {}
+
+
+def test_rows_after_skipped_names_stay_pending():
+    # 설명 단계 실패: 아무것도 안 쓴다. 배정 단계 실패(새 이름): 설명만 남는다.
+    assert _pending(_after([row("a", 3)], skipped=(("A", "describe"),))) == {"a": TargetGroup.NEW}
+    after = _after([row("a", 3)], profiles=(_profile("a"),), skipped=(("A", "assign"),))
+    assert _pending(after) == {"a": TargetGroup.UNASSIGNED}
+
+
+def test_rows_after_not_technology_is_not_pending():
+    after = _after(
+        [row("a", 3, prof(described=1), AssignmentSource.AUTO)],
+        profiles=(_profile("a", TechVerdict.NOT_TECHNOLOGY),), unassign=(("a", "A"),),
+    )
+    assert after[0].assignment_source is None
+    assert _pending(after) == {}
+
+
+def test_rows_after_kept_description_only_advances_the_document_count():
+    rows = [row("a", 9, prof(described=4), AssignmentSource.AUTO)]
+    write = ProfileWrite("a", "a", "a", TechVerdict.TECHNOLOGY, described_doc_count=9,
+                         keep_existing=True)
+    after = _after(rows, profiles=(write,))
+    assert after[0].profile == prof(described=9)
+    assert _pending(after) == {}
+
+
+def test_rows_after_never_touches_manual_rows():
+    manual = row("m", 9, prof(described=4), AssignmentSource.MANUAL)
+    after = _after(
+        [manual], profiles=(_profile("m"),), assignments=(_assignment("m"),),
+        unassign=(("m", "M"),),
+    )
+    assert after == [manual]
+
+
+def test_rows_after_carries_ambiguity_like_the_loader():
+    write = _assignment("a", None, "MultipleMeanings", {"meanings": ["x", "y"]})
+    after = _after(
+        [row("a", 3)], profiles=(_profile("a", TechVerdict.INSUFFICIENT),), assignments=(write,)
+    )
+    assert after[0].profile.ambiguous and after[0].profile.meanings == ("x", "y")

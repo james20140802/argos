@@ -136,7 +136,8 @@ def register(sub: argparse._SubParsersAction, common: argparse.ArgumentParser) -
     asg.add_argument("--all", action="store_true", help="기존 기술 전체를 다시 배정 (소급)")
     asg.add_argument(
         "--limit", type=_positive_int, default=None, metavar="N",
-        help="이번에 볼 이름 수 (기본: taxonomy.max_per_run, --all이면 제한 없음)",
+        help="이번에 볼 이름 수 (기본: taxonomy.max_per_run, --all이면 제한 없음). "
+        "하루 배치는 새 이름·배정만 할 이름에 taxonomy.new_name_share 몫을 먼저 둠",
     )
     asg.add_argument(
         "--name", action="append", default=[], metavar="NAME",
@@ -390,6 +391,29 @@ async def _collect_inputs(session, selected, rows):
             await external.aclose()
 
 
+def _group_counts(counts) -> str:
+    """"새 이름 A개 · 배정만 B개 · 다시 설명 C개[ · 다시 배정 D개]"."""
+    from argos.brain.tech_classify_store import TargetGroup
+
+    text = (
+        f"새 이름 {counts[TargetGroup.NEW]}개 · 배정만 {counts[TargetGroup.UNASSIGNED]}개"
+        f" · 다시 설명 {counts[TargetGroup.REFINE]}개"
+    )
+    if counts[TargetGroup.REASSIGN]:
+        text += f" · 다시 배정 {counts[TargetGroup.REASSIGN]}개"
+    return text
+
+
+def _print_counts(processed, waiting_rows, *, planned: bool) -> None:
+    """처리 개수와, 모드와 상관없이 전체 이름에서 센 남은 대기."""
+    from argos.brain import tech_classify_store as store
+    from argos.config import settings
+
+    waiting = store.count_groups(store.select_targets(waiting_rows, settings.user.taxonomy))
+    print(f"{'처리 예정' if planned else '처리'}: {_group_counts(processed)}")
+    print(f"{'기록하면 남을 대기' if planned else '남은 대기'}: {_group_counts(waiting)}")
+
+
 async def _assign(args: argparse.Namespace) -> int:
     from argos.brain import tech_classify_store as store
     from argos.brain.tech_classify import size_suggestions
@@ -428,6 +452,7 @@ async def _assign(args: argparse.Namespace) -> int:
             selected = store.select_targets(rows, cfg, all_names=args.all, limit=limit)
         if not selected:
             print("새로 배정할 기술 없음")
+            _print_counts(store.count_groups(()), rows, planned=args.dry_run)
             return EXIT_OK
         print(f"대상 이름 {len(selected)}개 — 설명·배정 계산 중 (LLM, 한 번에 하나)…")
         inputs = await _collect_inputs(session, selected, rows)
@@ -441,18 +466,27 @@ async def _assign(args: argparse.Namespace) -> int:
         print(f"(LLM 호출 {plan.llm_calls}회)")
         if plan.is_empty:
             print("변경 없음")
+            _print_counts(store.count_groups(()), rows, planned=args.dry_run)
             return EXIT_OK
+        skipped = set(plan.skipped_keys)
+        processed = store.count_groups((r, d) for r, d in selected if r.key not in skipped)
+        after = store.rows_after(rows, plan)
         if args.dry_run:
+            _print_counts(processed, after, planned=True)
             print("--dry-run: DB에는 아무것도 쓰지 않았습니다.")
             return EXIT_OK
         if not args.yes:
+            _print_counts(processed, after, planned=True)
             reply = input("이대로 기록할까요? [y/N] ").strip().lower()
             if reply not in ("y", "yes"):
                 print("취소되었습니다.")
+                waiting = store.count_groups(store.select_targets(rows, cfg))
+                print(f"남은 대기: {_group_counts(waiting)}")
                 return EXIT_GENERIC
         n = await store.write_plan(session, plan)
         await session.commit()
     print(f"✅ 배정을 기록했습니다 ({n}행, run {plan.run_id}).")
+    _print_counts(processed, after, planned=False)
     return EXIT_OK
 
 

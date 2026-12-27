@@ -242,6 +242,7 @@ class AssignPlan:
     llm_calls: int = 0
     # 다시 설명한 결과가 부족해 기존 설명·갈래를 유지한 이름.
     kept: tuple[tuple[str, str], ...] = ()  # (display, 이유)
+    skipped_keys: tuple[str, ...] = ()  # ``skipped``에 든 이름의 키
 
     @property
     def is_empty(self) -> bool:
@@ -464,6 +465,7 @@ async def build_plan(
 
     # --- 판정·설명
     skipped: list[tuple[str, str]] = []
+    skipped_keys: list[str] = []
     kept: list[tuple[str, str]] = []
     described: list[tuple[TargetInput, ProfileWrite, bool]] = []
     for t in targets:
@@ -483,6 +485,7 @@ async def build_plan(
                 # 인프라 실패: 프로필·배정을 쓰지 않는다. 기존 행(설명·described_doc_count)은
                 # 그대로 남아 다음 실행에서 다시 대상이 된다.
                 skipped.append((t.display, "describe"))
+                skipped_keys.append(t.key)
                 continue
             if got.verdict == TechVerdict.INSUFFICIENT and _has_description(t.existing):
                 why = (
@@ -559,9 +562,16 @@ async def build_plan(
                 evidence=_evidence_dict(t, prof, cur, reason="no leaves", round_no=0),
             )
 
+    retry: set[str] = set()
     for t, _p in to_assign:
         if t.key not in results:
             skipped.append((t.display, "assign"))
+            skipped_keys.append(t.key)
+            # 다시 설명했는데 갈래를 못 정했고 기존 배정 행이 있으면, 새 설명(문서 수 포함)만
+            # 저장할 경우 다시 고르지 않는다. 설명도 버려 다음 실행에서 다시 시도한다.
+            if t.needs_describe and t.existing is not None and t.key in (current or {}):
+                retry.add(t.key)
+    profiles = [p for p in profiles if p.key not in retry]
     assignments = [results[t.key] for t, _p in to_assign if t.key in results] + unclassified
     return AssignPlan(
         run_id=run_id or uuid.uuid4(),
@@ -572,6 +582,7 @@ async def build_plan(
         skipped=tuple(skipped),
         llm_calls=calls,
         kept=tuple(kept),
+        skipped_keys=tuple(skipped_keys),
     )
 
 

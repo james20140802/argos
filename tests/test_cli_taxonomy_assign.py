@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,14 @@ from argos import cli, taxonomy_cli
 from argos.brain import taxonomy as tx
 from argos.brain import taxonomy_store
 from argos.brain import tech_classify_store as store
-from argos.brain.tech_classify import AssignmentWrite, AssignPlan, ProfileWrite, TargetInput
+from argos.brain.tech_classify import (
+    AssignmentWrite,
+    AssignPlan,
+    ExistingProfile,
+    ProfileWrite,
+    TargetInput,
+)
+from argos.models.role_assignment import AssignmentSource
 from argos.models.technology_profile import TechVerdict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,11 +53,21 @@ class FakeFactory:
         return False
 
 
+def _row(eid, docs, described=None, source=None):
+    profile = (
+        None if described is None
+        else ExistingProfile(TechVerdict.TECHNOLOGY, None, "k", "설명", "role", described)
+    )
+    return store.NameRow(eid, eid, eid.upper(), docs, profile, source)
+
+
 def _plan():
     return AssignPlan(
         run_id=uuid.uuid4(),
         profiles=(ProfileWrite("e1", "claude code", "Claude Code", TechVerdict.TECHNOLOGY,
-                               description="코드를 짜는 에이전트"),),
+                               description="코드를 짜는 에이전트", described_doc_count=3),
+                  ProfileWrite("e2", "scion", "Scion", TechVerdict.INSUFFICIENT,
+                               described_doc_count=2)),
         assignments=(
             AssignmentWrite("e1", "claude code", "Claude Code", "b1", "에이전트 > 코딩", None, {}),
             AssignmentWrite("e2", "scion", "Scion", None, None, "InsufficientEvidence", {}),
@@ -61,7 +79,15 @@ def _plan():
 
 @pytest.fixture
 def env(monkeypatch):
-    state = {"tree": tx.SPIKE_SEED, "written": [], "tables": True, "rows": ["r"]}
+    state = {
+        "tree": tx.SPIKE_SEED, "written": [], "tables": True,
+        # 처리 대상: 새 이름 e1·e2, 다시 설명 e3. e4는 설명만 있는 배정 대기.
+        "rows": [
+            _row("e1", 3), _row("e2", 2),
+            _row("e3", 9, described=4, source=AssignmentSource.AUTO), _row("e4", 2, described=2),
+        ],
+        "plan": _plan(),
+    }
     session = FakeSession()
     state["session"] = session
     monkeypatch.setattr(taxonomy_cli, "AsyncSessionLocal", FakeFactory(session))
@@ -75,9 +101,11 @@ def env(monkeypatch):
     async def load_name_rows(_s):
         return state["rows"]
 
+    real_select = store.select_targets
+
     def select_targets(rows, cfg, *, all_names=False, limit=None):
-        state["select"] = (all_names, limit)
-        return [(SimpleNamespace(key="claude code"), True)] if rows else []
+        state.setdefault("select", (all_names, limit))  # 첫 호출 = 이번 회의 대상 고르기
+        return real_select(rows, cfg, all_names=all_names, limit=limit)
 
     async def collect(_s, selected, rows):
         return [TargetInput("e1", "claude code", "Claude Code", 3, (), None)]
@@ -87,7 +115,7 @@ def env(monkeypatch):
 
     async def make_plan(tree, inputs, cur):
         state["made"] = state.get("made", 0) + 1
-        return _plan()
+        return state["plan"]
 
     async def write_plan(_s, plan):
         state["written"].append(plan)
@@ -138,19 +166,17 @@ def test_assign_asks_and_writes_the_same_plan_without_recomputing(env, capsys, m
 
 def test_assign_yes_for_scheduler_and_all_flag(env, capsys):
     assert run("assign", "--yes", "--all") == 0
-    assert env["select"] == (True, None)  # 소급은 회당 상한 없음
+    assert env.pop("select") == (True, None)  # 소급은 회당 상한 없음
     assert run("assign", "--yes") == 0
     assert env["select"] == (False, 40)
 
 
 def test_assign_only_named_or_truth_file_names(env, capsys, monkeypatch):
-    rows = [SimpleNamespace(entity_id="e1"), SimpleNamespace(entity_id="e2")]
-    env["rows"] = rows
     got = {}
 
     def select_targets(subset, cfg, *, all_names=False, limit=None):
-        got["subset"] = [r.entity_id for r in subset]
-        got["all"] = all_names
+        if all_names:
+            got["subset"] = [r.entity_id for r in subset]
         return [(subset[0], True)] if subset else []
 
     async def resolve(_s, name):
@@ -159,18 +185,111 @@ def test_assign_only_named_or_truth_file_names(env, capsys, monkeypatch):
     monkeypatch.setattr(store, "select_targets", select_targets)
     monkeypatch.setattr(store, "resolve_canonical", resolve)
     assert run("assign", "--dry-run", "--name", "Codex", "--name", "nope") == 0
-    assert got == {"subset": ["e2"], "all": True}
+    assert got == {"subset": ["e2"]}
     assert "이름을 찾을 수 없습니다: 'nope'" in capsys.readouterr().out
 
+    got.clear()
     truth = ROOT / "evals" / "taxonomy_truth_arg313.json"
     assert run("assign", "--dry-run", "--names-from", str(truth)) == 0
     assert got["subset"] == ["e2"]  # 정답 33개 중 DB에 있는 것만
 
 
-def test_assign_with_nothing_new(env, capsys):
-    env["rows"] = []
+BEFORE = "새 이름 2개 · 배정만 1개 · 다시 설명 1개"
+# 계획(_plan)은 e1·e2를 배정한다 — e3·e4가 남는다.
+AFTER = "새 이름 0개 · 배정만 1개 · 다시 설명 1개"
+ZERO = "새 이름 0개 · 배정만 0개 · 다시 설명 0개"
+
+
+def _counts(out):
+    heads = ("처리:", "남은 대기:", "처리 예정:", "기록하면 남을 대기:")
+    return [line for line in out.splitlines() if line.startswith(heads)]
+
+
+def _skip_e3(env):
+    """e1·e2는 배정, e3은 LLM 실패, e4는 배정."""
+    plan = _plan()
+    env["plan"] = replace(
+        plan,
+        assignments=(*plan.assignments,
+                     AssignmentWrite("e4", "e4", "E4", "b1", "에이전트 > 코딩", None, {})),
+        skipped=(("E3", "describe"),), skipped_keys=("e3",),
+    )
+
+
+def test_assign_yes_reports_processed_and_waiting(env, capsys):
+    _skip_e3(env)
     assert run("assign", "--yes") == 0
-    assert "새로 배정할 기술 없음" in capsys.readouterr().out
+    assert _counts(capsys.readouterr().out) == [
+        "처리: 새 이름 2개 · 배정만 1개 · 다시 설명 0개",
+        "남은 대기: 새 이름 0개 · 배정만 0개 · 다시 설명 1개",
+    ]
+
+
+def test_assign_waiting_counts_cover_all_rows_beyond_the_limit(env, capsys):
+    env["plan"] = AssignPlan(run_id=uuid.uuid4(), profiles=(
+        ProfileWrite("e1", "e1", "E1", TechVerdict.NOT_TECHNOLOGY, described_doc_count=3),
+    ), skipped=(), unassign=(("e1", "E1"),))
+    assert run("assign", "--yes", "--limit", "1") == 0
+    assert _counts(capsys.readouterr().out) == [
+        "처리: 새 이름 1개 · 배정만 0개 · 다시 설명 0개",
+        "남은 대기: 새 이름 1개 · 배정만 1개 · 다시 설명 1개",
+    ]
+
+
+def test_assign_dry_run_reports_only_the_planned_form(env, capsys):
+    assert run("assign", "--dry-run") == 0
+    assert _counts(capsys.readouterr().out) == [
+        "처리 예정: 새 이름 2개 · 배정만 1개 · 다시 설명 1개",
+        f"기록하면 남을 대기: {AFTER}",
+    ]
+
+
+def test_assign_interactive_answers(env, capsys, monkeypatch):
+    planned = ["처리 예정: 새 이름 2개 · 배정만 1개 · 다시 설명 1개", f"기록하면 남을 대기: {AFTER}"]
+
+    def answer(reply):
+        def ask(_prompt):
+            assert _counts(capsys.readouterr().out) == planned  # 질문 앞에 예정
+            return reply
+        monkeypatch.setattr("builtins.input", ask)
+
+    answer("n")
+    assert run("assign") == 1
+    assert _counts(capsys.readouterr().out) == [f"남은 대기: {BEFORE}"]
+    answer("y")
+    assert run("assign") == 0
+    assert _counts(capsys.readouterr().out) == [
+        "처리: 새 이름 2개 · 배정만 1개 · 다시 설명 1개", f"남은 대기: {AFTER}",
+    ]
+
+
+def test_assign_all_shows_reassigned_count(env, capsys):
+    env["rows"].append(_row("e5", 4, described=4, source=AssignmentSource.AUTO))
+    assert run("assign", "--yes", "--all") == 0
+    assert _counts(capsys.readouterr().out)[0] == (
+        "처리: 새 이름 2개 · 배정만 1개 · 다시 설명 1개 · 다시 배정 1개"
+    )
+
+
+@pytest.mark.parametrize(
+    "rows, message, waiting",
+    [([], "새로 배정할 기술 없음", ZERO), (None, "변경 없음", BEFORE)],
+)
+def test_assign_with_nothing_to_write_still_reports(env, capsys, rows, message, waiting):
+    if rows is None:
+        env["plan"] = AssignPlan(run_id=uuid.uuid4(), skipped=(("E1", "describe"),),
+                                 skipped_keys=("e1", "e2", "e3", "e4"))
+    else:
+        env["rows"] = rows
+    assert run("assign", "--yes") == 0
+    out = capsys.readouterr().out
+    assert message in out
+    assert _counts(out) == [f"처리: {ZERO}", f"남은 대기: {waiting}"]
+    assert run("assign", "--dry-run") == 0
+    assert _counts(capsys.readouterr().out) == [
+        f"처리 예정: {ZERO}", f"기록하면 남을 대기: {waiting}"
+    ]
+    assert env["written"] == []
 
 
 def test_assign_without_tables_tells_to_migrate(env, capsys):
