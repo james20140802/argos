@@ -192,3 +192,9 @@ def test_rows_after_carries_ambiguity_like_the_loader():
         [row("a", 3)], profiles=(_profile("a", TechVerdict.INSUFFICIENT),), assignments=(write,)
     )
     assert after[0].profile.ambiguous and after[0].profile.meanings == ("x", "y")
+
+
+def test_reused_not_technology_profile_counts_as_reassign():
+    rejected = row("n", 4, prof(TechVerdict.NOT_TECHNOLOGY, 4), None)
+    ((got, describe),) = select_targets([rejected], CFG, all_names=True)
+    assert target_group(got, describe) == TargetGroup.REASSIGN

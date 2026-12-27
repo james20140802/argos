@@ -155,6 +155,9 @@ def target_group(row: NameRow, describe: bool) -> TargetGroup:
         return TargetGroup.NEW
     if describe:
         return TargetGroup.REFINE
+    # 기술 아님은 배정 행이 없는 게 정상이라 "배정만" 대기가 아니다(--all·--name 재사용).
+    if row.profile.verdict == TechVerdict.NOT_TECHNOLOGY:
+        return TargetGroup.REASSIGN
     if row.assignment_source is None:
         return TargetGroup.UNASSIGNED
     return TargetGroup.REASSIGN

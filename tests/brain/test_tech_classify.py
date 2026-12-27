@@ -490,3 +490,41 @@ async def test_nothing_to_keep_behaves_as_before(existing):
     assert plan.kept == ()
     assert not plan.profiles[0].keep_existing
     assert plan.assignments[0].unclassified_reason == UnclassifiedReason.INSUFFICIENT
+
+
+_AGENT = {"is_technology": True, "kind": "coding agent"}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps([_AGENT, {**_AGENT, "kind": "Coding Agent"}]),
+        f"{json.dumps(_AGENT)}\nCorrected:\n{json.dumps(_AGENT)}",
+        json.dumps([{"is_technology": False, "not_tech_kind": "company", "kind": "company"}, _AGENT]),
+        json.dumps([_AGENT, {"is_technology": False, "not_tech_kind": "organization", "kind": "lab"}]),
+    ],
+)
+def test_describe_result_one_distinct_meaning_is_not_ambiguous(raw):
+    got = describe_result(raw)
+    assert got == {**_AGENT, "multiple_meanings": False}
+
+
+@pytest.mark.parametrize("other", ["person", "place", "generic"])
+def test_describe_result_technology_and_non_company_thing_stays_ambiguous(other):
+    got = describe_result(
+        json.dumps([_AGENT, {"is_technology": False, "not_tech_kind": other, "kind": other}])
+    )
+    assert got["multiple_meanings"] is True
+    assert got["meanings"] == ["coding agent", other]
+
+
+def test_describe_result_items_without_meaning_text_stay_ambiguous():
+    got = describe_result(json.dumps([{"is_technology": True}, {"is_technology": True}]))
+    assert got["multiple_meanings"] is True and got["meanings"] == []
+
+
+@pytest.mark.asyncio
+async def test_preview_skipped_heading_only_promises_no_assignment():
+    llm = FakeLLM(describe={"Foo": TECH}, assign={"Foo": ConnectionError("down")})
+    plan = await build_plan([target("Foo")], LEAVES, llm, CFG)
+    assert "LLM 실패로 건너뜀 1개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):" in plan.preview_lines()

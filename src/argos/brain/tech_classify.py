@@ -39,7 +39,7 @@ class UnclassifiedReason:
     # 계획에서 빼고(``AssignPlan.skipped``) 다음 실행에서 다시 대상이 된다.
 
 
-def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str:
+def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str | None:
     """미분류 이유를 화면에 보여줄 문구로."""
     if reason != UnclassifiedReason.AMBIGUOUS:
         return reason
@@ -290,7 +290,7 @@ class AssignPlan:
                 lines.append(f"  - {display}")
         if self.skipped:
             lines.append(
-                f"LLM 실패로 건너뜀 {len(self.skipped)}개 (아무것도 쓰지 않음 — 다음 실행에서 다시 시도):"
+                f"LLM 실패로 건너뜀 {len(self.skipped)}개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):"
             )
             for display, stage in cut(list(self.skipped)):
                 lines.append(f"  - {display} ({'설명' if stage == 'describe' else '배정'} 단계)")
@@ -384,10 +384,15 @@ def _meanings(values: Any) -> list[str]:
     return list(dict.fromkeys(v for v in cleaned if v))[:5]
 
 
+def _meaning_text(item: Mapping[str, Any]) -> str:
+    return str(item.get("kind") or item.get("one_liner") or "")
+
+
 def describe_result(raw: str) -> dict[str, Any] | None:
     """설명 응답 -> dict. 읽을 수 없으면 None.
 
     모델이 뜻마다 객체를 하나씩 답하면(목록이든 연달아든) ``multiple_meanings``로 합친다.
+    기술 뜻이 하나뿐이고 나머지가 그 회사·조직이면(또는 같은 답의 반복이면) 뜻 하나다.
     """
     items = _json_values(_THINK_RE.sub("", raw or ""))
     if not items:
@@ -397,10 +402,17 @@ def describe_result(raw: str) -> dict[str, Any] | None:
     tech = [i for i in items if _truthy(i.get("is_technology"), True)]
     if not tech:
         return {**items[0], "multiple_meanings": False}
+    distinct = {_meaning_text(i).strip().casefold() for i in tech} - {""}
+    if len(distinct) == 1 and all(
+        str(i.get("not_tech_kind") or "").lower() in ("company", "organization")
+        for i in items
+        if i not in tech
+    ):
+        return {**tech[0], "multiple_meanings": False}
     return {
         **tech[0],
         "multiple_meanings": True,
-        "meanings": _meanings([i.get("kind") or i.get("one_liner") for i in items]),
+        "meanings": _meanings([_meaning_text(i) for i in items]),
     }
 
 
