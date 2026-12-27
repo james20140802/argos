@@ -18,7 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,7 @@ from argos.brain.tech_classify import (
     ExistingProfile,
     ScreenSignals,
     TargetInput,
+    UnclassifiedReason,
 )
 from argos.brain.tech_evidence import PatternEvidence, name_patterns
 from argos.config import AliasConfig, TaxonomyConfig, settings
@@ -153,12 +154,21 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
         p.entity_id: p
         for p in (await session.execute(select(TechnologyProfile))).scalars().all()
     }
-    sources = {
-        eid: AssignmentSource(src)
-        for eid, src in (
-            await session.execute(select(RoleAssignment.entity_id, RoleAssignment.source))
-        ).all()
-    }
+    sources: dict[Any, AssignmentSource] = {}
+    ambiguous: dict[Any, tuple[str, ...]] = {}  # 뜻이 여러 개라 미분류인 이름 -> 뜻 목록
+    for eid, src, reason, evidence in (
+        await session.execute(
+            select(
+                RoleAssignment.entity_id,
+                RoleAssignment.source,
+                RoleAssignment.unclassified_reason,
+                RoleAssignment.evidence,
+            )
+        )
+    ).all():
+        sources[eid] = AssignmentSource(src)
+        if reason == UnclassifiedReason.AMBIGUOUS:
+            ambiguous[eid] = tuple((evidence or {}).get("meanings") or ())
     out: list[NameRow] = []
     for eid, docs in docs_of.items():
         if eid not in entities:
@@ -171,16 +181,21 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
                 key=key,
                 name=name,
                 doc_count=len(docs),
-                profile=_existing(p) if p is not None else None,
+                profile=_existing(p, ambiguous.get(eid)) if p is not None else None,
                 assignment_source=sources.get(eid),
             )
         )
     return out
 
 
-def _existing(p: TechnologyProfile) -> ExistingProfile:
+def _existing(p: TechnologyProfile, meanings: tuple[str, ...] | None) -> ExistingProfile:
+    verdict = TechVerdict(p.verdict)
+    # 그 뒤에 다시 설명돼 판정이 바뀌었으면 남아 있는 배정 행의 이유는 옛것이다.
+    ambiguous = meanings is not None and verdict == TechVerdict.INSUFFICIENT
     return ExistingProfile(
-        verdict=TechVerdict(p.verdict),
+        verdict=verdict,
+        ambiguous=ambiguous,
+        meanings=meanings if ambiguous else (),
         not_tech_reason=p.not_tech_reason,
         kind=p.kind,
         description=p.description,
@@ -420,6 +435,13 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
         )
     now = func.now()
     for p in plan.profiles:
+        if p.keep_existing:  # 설명·모델·described_at은 그대로
+            await session.execute(
+                update(TechnologyProfile)
+                .where(TechnologyProfile.entity_id == p.entity_id)
+                .values(described_doc_count=p.described_doc_count, updated_at=now)
+            )
+            continue
         values = dict(
             verdict=p.verdict,
             not_tech_reason=p.not_tech_reason,

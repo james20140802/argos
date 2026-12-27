@@ -458,6 +458,7 @@ async def _assign(args: argparse.Namespace) -> int:
 
 async def _why(args: argparse.Namespace) -> int:
     from argos.brain import tech_classify_store as store
+    from argos.brain.tech_classify import unclassified_label
 
     async with AsyncSessionLocal() as session:
         if not await store.tables_exist(session):
@@ -485,11 +486,12 @@ async def _why(args: argparse.Namespace) -> int:
         print("  갈래: (배정 없음)")
         return EXIT_OK
     source = getattr(a.source, "value", a.source)
+    ev = a.evidence or {}
     if exp.leaf_path:
         print(f"  갈래: {exp.leaf_path}  [{source}]")
     else:
-        print(f"  갈래: 미분류 ({a.unclassified_reason})  [{source}]")
-    ev = a.evidence or {}
+        label = unclassified_label(a.unclassified_reason, ev.get("meanings") or ())
+        print(f"  갈래: 미분류 ({label})  [{source}]")
     print("  근거:")
     for nb in ev.get("neighbors") or []:
         where = nb.get("branch") or "미분류"

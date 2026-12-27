@@ -13,6 +13,7 @@ LLM이 만든 설명에 **LLM 없이 모은 증거**(나열·대안 이웃의 �
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from argos.brain.taxonomy import Tree, iter_branches
-from argos.brain.taxonomy_draft import _parse_json
+from argos.brain.taxonomy_draft import _THINK_RE, _parse_json
 from argos.brain.tech_evidence import Neighbor
 from argos.config import TaxonomyConfig
 from argos.models.technology_profile import NotTechReason, TechVerdict
@@ -33,8 +34,17 @@ class UnclassifiedReason:
 
     INSUFFICIENT = "InsufficientEvidence"  # 설명할 문장도, LLM 없는 증거도 없음
     NO_FIT = "NoFittingBranch"  # LLM이 맞는 갈래가 없다고 함(-1)
+    AMBIGUOUS = "MultipleMeanings"  # 이름이 서로 무관한 여러 뜻으로 쓰임
     # LLM 인프라 실패(연결·타임아웃·응답 파싱 불가)는 미분류로 저장하지 않는다 —
     # 계획에서 빼고(``AssignPlan.skipped``) 다음 실행에서 다시 대상이 된다.
+
+
+def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str:
+    """미분류 이유를 화면에 보여줄 문구로."""
+    if reason != UnclassifiedReason.AMBIGUOUS:
+        return reason
+    label = f"{reason} — 뜻이 여러 개라 하나로 정할 수 없음"
+    return f"{label}: {' / '.join(meanings)}" if meanings else label
 
 
 # --------------------------------------------------------------------- #
@@ -166,6 +176,9 @@ class ExistingProfile:
     description: str | None
     role_en: str | None
     described_doc_count: int
+    # 배정 행에서 읽는다: 뜻이 여러 개라 미분류로 둔 이름.
+    ambiguous: bool = False
+    meanings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,10 @@ class ProfileWrite:
     role_en: str | None = None
     described_doc_count: int = 0
     model: str | None = None
+    ambiguous: bool = False
+    meanings: tuple[str, ...] = ()
+    # 다시 설명한 결과가 부족해 기존 설명을 둔다 — described_doc_count만 올린다.
+    keep_existing: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,6 +240,8 @@ class AssignPlan:
     # LLM 인프라 실패로 이번 계획에서 뺀 이름(아무것도 쓰지 않는다 → 다음 실행에서 다시 대상).
     skipped: tuple[tuple[str, str], ...] = ()  # (display, "describe" | "assign")
     llm_calls: int = 0
+    # 다시 설명한 결과가 부족해 기존 설명·갈래를 유지한 이름.
+    kept: tuple[tuple[str, str], ...] = ()  # (display, 이유)
 
     @property
     def is_empty(self) -> bool:
@@ -253,10 +272,17 @@ class AssignPlan:
                 lines.append(f"      … 외 {len(items) - sample}개")
         lines.append(f"미분류 {len(unclassified)}개:")
         for a in cut(unclassified):
-            lines.append(f"  - {a.display} ({a.unclassified_reason})")
+            label = unclassified_label(a.unclassified_reason, a.evidence.get("meanings") or ())
+            lines.append(f"  - {a.display} ({label})")
         lines.append(f"기술 아님으로 거른 이름 {len(self.screened)}개:")
         for display, reason in cut(list(self.screened)):
             lines.append(f"  - {display} ({reason})")
+        if self.kept:
+            lines.append(
+                f"기존 설명과 갈래를 유지한 이름 {len(self.kept)}개 (다시 설명했지만 새 설명을 정할 수 없음):"
+            )
+            for display, why in cut(list(self.kept)):
+                lines.append(f"  - {display} ({why})")
         if self.unassign:
             lines.append(f"기존 자동 배정을 지울 이름 {len(self.unassign)}개:")
             for _eid, display in cut(list(self.unassign)):
@@ -274,8 +300,10 @@ class AssignPlan:
 # 2. LLM 단계
 # --------------------------------------------------------------------- #
 DESCRIBE_PROMPT = """Below are sentences from tech news articles that mention "{name}".
-Describe what {name} IS, based only on these sentences. Return JSON:
-{{"is_technology": true if {name} is a technology (a product, model, tool, library, framework, protocol, service, platform or benchmark); false if it is a company, organization, person, place, event or a generic word,
+Describe what {name} IS, based only on these sentences. Return exactly one JSON object, never a list:
+{{"multiple_meanings": true ONLY if the sentences use the name for two or more unrelated things (e.g. a monitoring tool in one article and a GPU cluster in another); versions, editions, features or plans of one product, or a company and its own product, are ONE meaning, so false,
+ "meanings": short English noun phrases, one per meaning, when "multiple_meanings" is true; else [],
+ "is_technology": true if {name} is a technology (a product, model, tool, library, framework, protocol, service, platform or benchmark); false if it is a company, organization, person, place, event or a generic word. When there are several meanings, true if any of them is a technology,
  "not_tech_kind": one of "company", "person", "place", "generic", "none",
  "enough": false if the sentences do not say what {name} is or does (for example only funding, pricing, adoption or partnership news),
  "kind": short noun phrase for the type of thing (e.g. "coding agent", "open-weight LLM", "inference engine", "database", "benchmark"),
@@ -323,13 +351,56 @@ def _truthy(value: Any, default: bool) -> bool:
     return default
 
 
+_JSON_START = re.compile(r"[{\[]")
+
+
+def _json_values(text: str) -> list[dict[str, Any]] | None:
+    """글 속의 JSON 객체(목록이면 그 항목)를 순서대로. 잘린 객체가 있으면 None."""
+    decoder = json.JSONDecoder()
+    items: list[dict[str, Any]] = []
+    pos = 0
+    while found := _JSON_START.search(text, pos):
+        start = found.start()
+        try:
+            value, pos = decoder.raw_decode(text, start)
+        except ValueError:
+            # 잘린 응답을 "뜻 하나"로 읽으면 안 된다. 본문 속 대괄호("[참고]")만 넘긴다.
+            if text[start] == "{" or text[start + 1 :].lstrip().startswith("{"):
+                return None
+            pos = start + 1
+            continue
+        values = value if isinstance(value, list) else [value]
+        if all(isinstance(v, dict) for v in values):
+            items.extend(values)
+    return items
+
+
+def _meanings(values: Any) -> list[str]:
+    """빈 것·중복을 뺀 뜻 목록(각 120자, 최대 5개)."""
+    if not isinstance(values, list):
+        return []
+    cleaned = (str(v or "").strip()[:120] for v in values)
+    return list(dict.fromkeys(v for v in cleaned if v))[:5]
+
+
 def describe_result(raw: str) -> dict[str, Any] | None:
-    """설명 응답 -> dict. 읽을 수 없으면 None."""
-    try:
-        data = _parse_json(raw)
-    except (ValueError, TypeError):
+    """설명 응답 -> dict. 읽을 수 없으면 None.
+
+    모델이 뜻마다 객체를 하나씩 답하면(목록이든 연달아든) ``multiple_meanings``로 합친다.
+    """
+    items = _json_values(_THINK_RE.sub("", raw or ""))
+    if not items:
         return None
-    return data if isinstance(data, dict) else None
+    if len(items) == 1:
+        return items[0]
+    tech = [i for i in items if _truthy(i.get("is_technology"), True)]
+    if not tech:
+        return {**items[0], "multiple_meanings": False}
+    return {
+        **tech[0],
+        "multiple_meanings": True,
+        "meanings": _meanings([i.get("kind") or i.get("one_liner") for i in items]),
+    }
 
 
 def evidence_lines(target: TargetInput, current: Mapping[str, str | None]) -> list[str]:
@@ -393,6 +464,7 @@ async def build_plan(
 
     # --- 판정·설명
     skipped: list[tuple[str, str]] = []
+    kept: list[tuple[str, str]] = []
     described: list[tuple[TargetInput, ProfileWrite, bool]] = []
     for t in targets:
         if not t.needs_describe and t.existing is not None:
@@ -401,6 +473,7 @@ async def build_plan(
                 entity_id=t.entity_id, key=t.key, display=t.display, verdict=ex.verdict,
                 not_tech_reason=ex.not_tech_reason, kind=ex.kind, description=ex.description,
                 role_en=ex.role_en, described_doc_count=ex.described_doc_count,
+                ambiguous=ex.ambiguous, meanings=ex.meanings,
             )
             described.append((t, prof, False))
         else:
@@ -411,6 +484,14 @@ async def build_plan(
                 # 그대로 남아 다음 실행에서 다시 대상이 된다.
                 skipped.append((t.display, "describe"))
                 continue
+            if got.verdict == TechVerdict.INSUFFICIENT and _has_description(t.existing):
+                why = (
+                    unclassified_label(UnclassifiedReason.AMBIGUOUS, got.meanings)
+                    if got.ambiguous
+                    else "근거 부족"
+                )
+                kept.append((t.display, why))
+                got = _keep_existing(got, t.existing)
             described.append((t, got, True))
 
     # 이번 회에 기술이 아니라고 판정된 이름은 이웃 증거에서도 뺀다(OpenAI가 이웃이면 안 된다).
@@ -426,11 +507,18 @@ async def build_plan(
             continue
         if written:
             profiles.append(prof)
-        if prof.verdict == TechVerdict.INSUFFICIENT and t.evidence_count == 0:
+        if prof.keep_existing and t.key in cur:
+            continue  # 갈래도 그대로 둔다
+        reason = None
+        if prof.ambiguous:
+            reason = UnclassifiedReason.AMBIGUOUS  # 증거가 있어도 뜻을 고르지 않는다
+        elif prof.verdict == TechVerdict.INSUFFICIENT and t.evidence_count == 0:
+            reason = UnclassifiedReason.INSUFFICIENT
+        if reason is not None:
             unclassified.append(
                 AssignmentWrite(
                     entity_id=t.entity_id, key=t.key, display=t.display, branch_id=None,
-                    leaf_path=None, unclassified_reason=UnclassifiedReason.INSUFFICIENT,
+                    leaf_path=None, unclassified_reason=reason,
                     evidence=_evidence_dict(t, prof, cur, reason="", round_no=0),
                 )
             )
@@ -483,6 +571,24 @@ async def build_plan(
         screened=tuple(screened),
         skipped=tuple(skipped),
         llm_calls=calls,
+        kept=tuple(kept),
+    )
+
+
+def _has_description(ex: ExistingProfile | None) -> bool:
+    """지킬 만한 정상 설명이 있는가."""
+    return (
+        ex is not None
+        and ex.verdict == TechVerdict.TECHNOLOGY
+        and bool(ex.description or ex.role_en)
+    )
+
+
+def _keep_existing(got: ProfileWrite, ex: ExistingProfile) -> ProfileWrite:
+    """새 판정을 버리고 기존 설명을 둔다. 문서 수만 새것이라 같은 문서로는 다시 고르지 않는다."""
+    return replace(
+        got, verdict=ex.verdict, kind=ex.kind, description=ex.description, role_en=ex.role_en,
+        ambiguous=False, meanings=(), keep_existing=True,
     )
 
 
@@ -527,6 +633,14 @@ async def _describe(
             ),
             1,
         )
+    if _truthy(data.get("multiple_meanings"), False):
+        return (
+            ProfileWrite(
+                verdict=TechVerdict.INSUFFICIENT, ambiguous=True,
+                meanings=tuple(_meanings(data.get("meanings"))), model=model_name, **base,
+            ),
+            1,
+        )
     verdict = TechVerdict.TECHNOLOGY if _truthy(data.get("enough"), True) else TechVerdict.INSUFFICIENT
     if verdict == TechVerdict.INSUFFICIENT:
         # 근거 없는 추측 설명은 저장하지 않는다(문서가 늘면 다시 설명한다).
@@ -548,7 +662,7 @@ def _evidence_dict(
     reason: str,
     round_no: int,
 ) -> dict[str, Any]:
-    return {
+    evidence = {
         "neighbors": [
             {
                 "name": nb.key,
@@ -567,6 +681,9 @@ def _evidence_dict(
         "llm_reason": reason,
         "round": round_no,
     }
+    if prof.ambiguous:
+        evidence["meanings"] = list(prof.meanings)
+    return evidence
 
 
 async def _assign_one(

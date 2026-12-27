@@ -17,7 +17,7 @@ from sqlalchemy.pool import NullPool
 from argos.brain import taxonomy as tx
 from argos.brain import tech_classify_store as store
 from argos.brain.taxonomy_store import apply_plan, load_confirmed, plan_apply
-from argos.brain.tech_classify import build_plan, leaves_of
+from argos.brain.tech_classify import UnclassifiedReason, build_plan, leaves_of
 from argos.config import TaxonomyConfig, settings
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
@@ -227,3 +227,83 @@ async def test_external_tags_are_collected_when_the_profile_is_reused(factory, m
     assert code.needs_describe is False
     assert code.external_tags == ("gh:coding-agent",)
     assert ext.asked == [["acme/zzclscode"]]
+
+
+class AnswerLLM:
+    def __init__(self, describe):
+        self.describe = describe
+
+    async def query(self, role, prompt, **kw):
+        assert prompt.startswith("Below are sentences"), "배정을 물으면 안 된다"
+        return json.dumps(self.describe)
+
+
+async def _plan_for(factory, llm, keys):
+    async with factory() as session:
+        tree = await load_confirmed(session)
+        rows = [r for r in await store.load_name_rows(session) if r.key.startswith("zzcls")]
+        picked = [(r, True) for r in rows if r.key in keys]
+        inputs = await store.build_inputs(session, picked, CFG, all_rows=rows)
+        plan = await build_plan(inputs, leaves_of(tree), llm, CFG,
+                                current=await store.current_assignments(session, tree))
+        await store.write_plan(session, plan)
+        await session.commit()
+
+
+async def test_ambiguous_round_trip(factory):
+    async with factory() as session:
+        await apply_plan(session, plan_apply(None, tx.SPIKE_SEED))
+        await _seed(session)
+        await session.commit()
+    answer = [{"is_technology": True, "kind": "monitoring tool"},
+              {"is_technology": True, "kind": "GPU supercluster"}]
+    await _plan_for(factory, AnswerLLM(answer), {"zzclscode"})
+
+    async with factory() as session:
+        rows = [r for r in await store.load_name_rows(session) if r.key == "zzclscode"]
+        assert rows[0].profile.ambiguous
+        assert rows[0].profile.meanings == ("monitoring tool", "GPU supercluster")
+        assert store.select_targets(rows, CFG) == []
+        exp = await store.explain(session, "Zzclscode", await load_confirmed(session))
+        assert exp.assignment.unclassified_reason == UnclassifiedReason.AMBIGUOUS
+        assert exp.assignment.evidence["meanings"] == ["monitoring tool", "GPU supercluster"]
+
+
+async def test_kept_description_round_trip(factory):
+    async with factory() as session:
+        await apply_plan(session, plan_apply(None, tx.SPIKE_SEED))
+        ids = await _seed(session)
+        tree = await load_confirmed(session)
+        branch = uuid.UUID(leaves_of(tree)[0].branch_id)
+        session.add(TechnologyProfile(
+            entity_id=ids["zzclscode"], verdict=TechVerdict.TECHNOLOGY, kind="agent",
+            description="기존 설명", role_en="Old role.", described_doc_count=1, model="old-model",
+        ))
+        session.add(RoleAssignment(
+            entity_id=ids["zzclscode"], branch_id=branch, evidence={},
+            source=AssignmentSource.AUTO,
+        ))
+        await session.commit()
+
+    async def profile(session):
+        return (await session.execute(
+            select(TechnologyProfile).where(TechnologyProfile.entity_id == ids["zzclscode"])
+        )).scalar_one()
+
+    async with factory() as session:
+        described_at = (await profile(session)).described_at
+
+    await _plan_for(factory, AnswerLLM({"is_technology": True, "enough": False}), {"zzclscode"})
+
+    async with factory() as session:
+        p = await profile(session)
+        assert (p.verdict, p.kind, p.description, p.role_en, p.model) == (
+            TechVerdict.TECHNOLOGY, "agent", "기존 설명", "Old role.", "old-model"
+        )
+        assert p.described_at == described_at
+        assert p.described_doc_count == 3
+        assert await session.scalar(
+            select(RoleAssignment.branch_id).where(RoleAssignment.entity_id == ids["zzclscode"])
+        ) == branch
+        rows = [r for r in await store.load_name_rows(session) if r.key == "zzclscode"]
+        assert store.select_targets(rows, CFG) == []

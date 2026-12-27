@@ -12,8 +12,10 @@ from argos.brain.tech_classify import (
     TargetInput,
     UnclassifiedReason,
     build_plan,
+    describe_result,
     leaves_of,
     size_suggestions,
+    unclassified_label,
 )
 from argos.brain.tech_evidence import Neighbor
 from argos.config import TaxonomyConfig
@@ -286,3 +288,176 @@ def test_prefer_full_name_over_fragment():
     # 긴 표기가 드물면(조각의 절반 미만) 바꾸지 않는다.
     texts = ["Claude Code is great. Claude Code again. Claude Code CLI once. Claude Code more."]
     assert prefer_full_name("Claude Code", ["Claude Code CLI"], texts) == "Claude Code"
+
+
+# --- ARG-355: 뜻이 여러 개인 이름 -------------------------------------- #
+MONITOR = {**TECH, "kind": "monitoring tool"}
+CLUSTER = {**TECH, "kind": "GPU supercluster"}
+NOT_TECH = {**TECH, "is_technology": False, "not_tech_kind": "generic"}
+MEANINGS = ["monitoring tool", "GPU supercluster"]
+
+
+def test_describe_result_reads_fenced_array_as_multiple_meanings():
+    raw = f"```json\n{json.dumps([MONITOR, CLUSTER], indent=2)}\n```\nThe name is used for two things."
+    data = describe_result(raw)
+    assert data["multiple_meanings"] is True
+    assert data["meanings"] == MEANINGS
+
+
+def test_describe_result_reads_consecutive_objects_like_an_array():
+    raw = f"{json.dumps(MONITOR)}\n{json.dumps(CLUSTER)}"
+    assert describe_result(raw) == describe_result(json.dumps([MONITOR, CLUSTER]))
+    assert describe_result(raw)["meanings"] == MEANINGS
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps([TECH]),
+        json.dumps(TECH) + "\nThat is my answer [see above].",
+        "<think>{maybe</think>\n" + json.dumps(TECH),
+    ],
+)
+def test_describe_result_reads_a_single_object(raw):
+    assert describe_result(raw) == TECH
+
+
+def test_describe_result_array_of_non_technologies_is_not_ambiguous():
+    data = describe_result(json.dumps([NOT_TECH, {**NOT_TECH, "kind": "principle"}]))
+    assert data["is_technology"] is False
+    assert not data.get("multiple_meanings")
+
+
+def test_describe_result_meanings_are_cleaned():
+    items = [{"is_technology": True, "kind": "x" * 200}, {"one_liner": "A thing."},
+             {"kind": "x" * 200}, {"kind": ""}]
+    items += [{"kind": f"k{i}"} for i in range(9)]
+    assert describe_result(json.dumps(items))["meanings"] == ["x" * 120, "A thing.", "k0", "k1", "k2"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" + json.dumps(MONITOR) + ', {"is_tech',
+        json.dumps(MONITOR) + '\n{"is_tech',
+        "[]",
+        "not json",
+        "",
+    ],
+)
+def test_describe_result_unreadable(raw):
+    assert describe_result(raw) is None
+
+
+def test_unclassified_label():
+    reason = UnclassifiedReason.AMBIGUOUS
+    assert reason == "MultipleMeanings"
+    head = "MultipleMeanings — 뜻이 여러 개라 하나로 정할 수 없음"
+    assert unclassified_label(reason) == head
+    assert unclassified_label(reason, ["a", "b"]) == head + ": a / b"
+    assert unclassified_label(UnclassifiedReason.NO_FIT, ["a"]) == "NoFittingBranch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,answer",
+    [
+        ("Prometheus", [MONITOR, CLUSTER]),
+        ("Engine", [MONITOR, CLUSTER]),
+        ("Prometheus", {**TECH, "multiple_meanings": True, "meanings": MEANINGS}),
+    ],
+)
+async def test_multiple_meanings_stay_unclassified_with_a_reason(name, answer):
+    llm = FakeLLM(describe={name: answer})
+    t = target(name, neighbors=[Neighbor("git", 2, ())])
+    plan = await build_plan([t], LEAVES, llm, CFG, current={"git": CODING.path})
+    assert llm.calls == [("describe", name)]  # 이웃 증거가 있어도 배정을 묻지 않는다
+    (p,) = plan.profiles
+    assert p.verdict == TechVerdict.INSUFFICIENT and p.ambiguous
+    assert (p.kind, p.description, p.role_en) == (None, None, None)
+    (a,) = plan.assignments
+    assert a.branch_id is None
+    assert a.unclassified_reason == UnclassifiedReason.AMBIGUOUS
+    assert a.evidence["meanings"] == MEANINGS
+    assert plan.skipped == ()
+    label = unclassified_label(UnclassifiedReason.AMBIGUOUS, MEANINGS)
+    assert f"{name} ({label})" in "\n".join(plan.preview_lines())
+
+
+@pytest.mark.asyncio
+async def test_multiple_non_technology_meanings_are_screened():
+    llm = FakeLLM(describe={"value": [NOT_TECH, {**NOT_TECH, "kind": "principle"}]})
+    plan = await build_plan([target("value")], LEAVES, llm, CFG)
+    assert plan.screened == (("value", NotTechReason.GENERIC),)
+    assert plan.profiles[0].verdict == TechVerdict.NOT_TECHNOLOGY
+    assert not plan.profiles[0].ambiguous and plan.assignments == ()
+
+
+@pytest.mark.asyncio
+async def test_stored_ambiguous_profile_stays_unclassified_when_reused():
+    ex = ExistingProfile(TechVerdict.INSUFFICIENT, None, None, None, None, 4,
+                         ambiguous=True, meanings=tuple(MEANINGS))
+    llm = FakeLLM()
+    t = target("Prometheus", existing=ex, needs=False, neighbors=[Neighbor("git", 2, ())])
+    plan = await build_plan([t], LEAVES, llm, CFG, current={"git": CODING.path})
+    assert llm.calls == [] and plan.profiles == ()
+    (a,) = plan.assignments
+    assert a.unclassified_reason == UnclassifiedReason.AMBIGUOUS
+    assert a.evidence["meanings"] == MEANINGS
+
+
+NORMAL = ExistingProfile(TechVerdict.TECHNOLOGY, None, "agent", "기존 정상 설명", "Old role.", 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,sentences,why",
+    [
+        ({**TECH, "enough": False}, 3, "근거 부족"),
+        ([MONITOR, CLUSTER], 3, unclassified_label(UnclassifiedReason.AMBIGUOUS, MEANINGS)),
+        (None, 2, "근거 부족"),
+    ],
+)
+async def test_normal_description_is_kept_when_redescribe_is_insufficient(answer, sentences, why):
+    llm = FakeLLM(describe={"Foo": answer})
+    t = target("Foo", existing=NORMAL, needs=True, sentences=sentences,
+               neighbors=[Neighbor("git", 2, ())])
+    plan = await build_plan([t], LEAVES, llm, CFG, current={"foo": CODING.path})
+    assert plan.assignments == () and plan.unassign == ()
+    (p,) = plan.profiles
+    assert p.keep_existing and not p.ambiguous
+    assert p.verdict == TechVerdict.TECHNOLOGY
+    assert (p.kind, p.description, p.role_en) == ("agent", "기존 정상 설명", "Old role.")
+    assert p.described_doc_count == t.doc_count
+    assert plan.kept == (("Foo", why),)
+    out = "\n".join(plan.preview_lines())
+    assert "기존 설명과 갈래를 유지한 이름 1개" in out and f"Foo ({why})" in out
+    assert not plan.is_empty
+
+
+@pytest.mark.asyncio
+async def test_kept_description_without_an_assignment_is_still_assigned():
+    llm = FakeLLM(describe={"Foo": {**TECH, "enough": False}},
+                  assign={"Foo": {"leaf_index": CODING.index}})
+    plan = await build_plan([target("Foo", existing=NORMAL)], LEAVES, llm, CFG, current={})
+    (a,) = plan.assignments
+    assert a.leaf_path == CODING.path
+    assert a.evidence["description"] == "기존 정상 설명" and a.evidence["kind"] == "agent"
+    assert plan.profiles[0].keep_existing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing",
+    [
+        ExistingProfile(TechVerdict.NOT_TECHNOLOGY, NotTechReason.LLM, None, "d", "r", 2),
+        ExistingProfile(TechVerdict.INSUFFICIENT, None, None, None, None, 2),
+    ],
+)
+async def test_nothing_to_keep_behaves_as_before(existing):
+    llm = FakeLLM(describe={"Foo": {**TECH, "enough": False}})
+    plan = await build_plan([target("Foo", existing=existing)], LEAVES, llm, CFG,
+                            current={"foo": None})
+    assert plan.kept == ()
+    assert not plan.profiles[0].keep_existing
+    assert plan.assignments[0].unclassified_reason == UnclassifiedReason.INSUFFICIENT

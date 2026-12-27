@@ -224,3 +224,22 @@ def test_why_prints_branch_and_evidence(env, capsys, monkeypatch):
     for s in ("갈래: 에이전트 > 코딩", "codex (4회", "Claude Code, Codex, and Cursor",
               "is a terminal coding agent", "gh:cli", "문장 수: 9", "LLM 이유"):
         assert s in out
+
+
+def test_why_names_the_meanings_of_an_ambiguous_name(env, capsys, monkeypatch):
+    profile = SimpleNamespace(verdict=TechVerdict.INSUFFICIENT, not_tech_reason=None, kind=None,
+                              description=None, described_doc_count=4, model="gemma4:26b")
+    assignment = SimpleNamespace(
+        source=SimpleNamespace(value="Auto"), unclassified_reason="MultipleMeanings",
+        evidence={"meanings": ["monitoring tool", "GPU supercluster"]},
+    )
+
+    async def explain(_s, name, tree):
+        return store.Explanation("Prometheus", "prometheus", profile, assignment, None)
+
+    monkeypatch.setattr(store, "explain", explain)
+    assert run("why", "Prometheus") == 0
+    assert (
+        "갈래: 미분류 (MultipleMeanings — 뜻이 여러 개라 하나로 정할 수 없음: "
+        "monitoring tool / GPU supercluster)"
+    ) in capsys.readouterr().out
