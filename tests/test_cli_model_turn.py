@@ -78,6 +78,8 @@ def _job(argv: list[str]) -> str | None:
         (["taxonomy", "apply"], None),
         (["taxonomy", "apply", "--dry-run"], None),
         (["taxonomy", "why", "x"], None),
+        (["reports"], None),
+        (["reports", "--eval"], "reports eval"),
         # 코드 확인 행
         (["resummarize-events"], "resummarize-events"),
         (["resummarize-events", "--dry-run"], None),
