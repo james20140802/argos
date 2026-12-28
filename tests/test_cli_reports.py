@@ -376,3 +376,62 @@ async def test_eval_prints_totals_and_changes_nothing(monkeypatch, capsys):
         assert ns.tool.normalized_key not in current
         assert ns.firm.normalized_key not in current
         assert not [p for p in prompts if 'currently in "zzarg351 위' in p]
+
+
+def test_list_folds_newlines_in_names_and_titles(listing, capsys):
+    listing.reports = [
+        _rep(ReportKind.NOT_SIMILAR, "Qd\nrant", other_name="Re \t dis"),
+        _rep(
+            ReportKind.WRONG_BRANCH, "vLLM",
+            before={"assignment": {"branch_name": "학\n습"}}, after={"branch_name": "서\r\n빙"},
+        ),
+        _rep(ReportKind.MIXED_EVENT, "옛", event_id=EVENT_ID),
+    ]
+    listing.spans = {
+        EVENT_ID: report_query.EventSpan(
+            title="두 줄\n제목", date=date(2026, 3, 10), start=date(2026, 3, 8), end=date(2026, 3, 14)
+        )
+    }
+    assert _run() == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 4
+    assert lines[0].endswith("Qd rant: 상대 Re dis")
+    assert lines[1].endswith("vLLM: 학 습 → 서 빙")
+    assert lines[2].endswith("두 줄 제목")
+
+
+def test_eval_row_is_one_line():
+    from argos.brain.report_eval import Scored
+
+    row = reports_cli._score_line(Scored("v\nLLM", False, "위 >\n아래", "기술  아님"))
+    assert row == "틀림  v LLM: 신고 위 > 아래 / 자동 기술 아님"
+
+
+@needs_db
+@pytest.mark.asyncio
+async def test_eval_fails_when_the_model_answers_nothing(monkeypatch, capsys):
+    from argos.brain import llm_client, taxonomy_draft, tech_classify
+
+    real_load = report_query.load_reports
+    async with _seeded() as (Session, ns):
+        async def load(s):
+            return [r for r in await real_load(s) if r.id in ns.report_ids]
+
+        async def down(llm, prompt, cfg):
+            raise RuntimeError("model down")
+
+        async def unload():
+            return None
+
+        monkeypatch.setattr(settings.user.taxonomy, "external_enabled", False)
+        monkeypatch.setattr(llm_client, "get_taxonomy_llm_client", lambda: _LLM(ns.b.name))
+        monkeypatch.setattr(taxonomy_draft, "_unload_resident_models", unload)
+        monkeypatch.setattr(tech_classify, "_query", down)
+        monkeypatch.setattr(report_query, "load_reports", load)
+        monkeypatch.setattr(reports_cli, "AsyncSessionLocal", Session)
+
+        args = cli._build_parser().parse_args(["reports", "--eval"])
+        assert await reports_cli._eval(args) == 1
+        out = capsys.readouterr().out
+        assert "모델이 답하지 못해 채점하지 못했습니다" in out
+        assert "채점할 신고 없음" not in out

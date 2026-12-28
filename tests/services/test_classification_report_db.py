@@ -1399,3 +1399,94 @@ async def test_mixed_event_undo_then_report_again_makes_new_row():
         assert old.id == first and old.reverted_at is not None
         assert new.id == second and new.reverted_at is None
         assert await _event_state(Session, ns.event) == state
+
+
+# --- ARG-317: 고친 분류는 대표 이름 재계산과 밤 쓰기를 견딘다 ------------------
+
+
+@pytest.mark.parametrize("choice", ["branch", "none"])
+async def test_manual_branch_keeps_the_canonical_when_the_other_spelling_grows(choice) -> None:
+    from sqlalchemy import delete, update
+
+    from argos.brain import alias_store
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.entity import Entity
+    from argos.models.entity_alias import AliasRule, EntityAlias
+    from argos.models.tech_item import CategoryType, TechItem
+
+    async with _seeded() as (Session, ns):
+        key, spaced = f"zzarg{ns.sfx}hug face", f"zzarg{ns.sfx}hugface"
+        items: list = []
+        try:
+            async with Session() as s:
+                await s.execute(
+                    update(Entity).where(Entity.id == ns.tech).values(name=key, normalized_key=key)
+                )
+                await s.execute(
+                    update(Entity)
+                    .where(Entity.id == ns.alias)
+                    .values(name=spaced, normalized_key=spaced)
+                )
+                await s.execute(
+                    update(EntityAlias)
+                    .where(EntityAlias.alias_entity_id == ns.alias)
+                    .values(rule=AliasRule.SPACING)
+                )
+                await s.commit()
+            branch = ns.b if choice == "branch" else None
+            await _report(Session, ns.tech, branch)
+            async with Session() as s:
+                for _ in range(3):
+                    item = TechItem(
+                        title="zzarg317",
+                        source_url=f"https://e.example/zzarg317/{uuid.uuid4()}",
+                        raw_content="x",
+                        category=CategoryType.MAINSTREAM,
+                    )
+                    s.add(item)
+                    await s.flush()
+                    items.append(item.id)
+                    s.add(DocumentEntity(tech_item_id=item.id, entity_id=ns.alias))
+                await s.commit()
+
+            async with Session() as s:
+                await alias_store.apply_aliases(s, await alias_store.plan_aliases(s))
+                await s.commit()
+            assert (await _alias_rows(Session, ns))[ns.alias][0] == ns.tech
+            assert not {ns.tech, ns.alias} & await _targets(Session)
+            path = (await _page(Session, ns.tech)).branch_path
+            assert [b.id for b in path] == ([ns.top, ns.b] if branch else [])
+            async with Session() as s:
+                again = await alias_store.plan_aliases(s)
+            assert not [
+                link for link in (*again.added, *again.removed) if link.alias_id in ns.entity_ids
+            ]
+        finally:
+            async with Session() as s:
+                await s.execute(delete(TechItem).where(TechItem.id.in_(items)))
+                await s.commit()
+
+
+async def test_write_plan_made_before_a_branch_report_keeps_the_page() -> None:
+    from argos.brain.tech_classify import AssignPlan, ProfileWrite
+    from argos.brain.tech_classify_store import write_plan
+    from argos.models.technology_profile import TechVerdict
+
+    async with _seeded() as (Session, ns):
+        plan = AssignPlan(  # 신고 전에 세운 계획: 기술 아님 + 배정 해제
+            run_id=uuid.uuid4(),
+            profiles=(
+                ProfileWrite(
+                    ns.tech, "k", "d", TechVerdict.NOT_TECHNOLOGY, not_tech_reason="LLM"
+                ),
+            ),
+            assignments=(),
+            unassign=((ns.tech, "d"),),
+        )
+        await _report(Session, ns.tech, ns.b)
+        profile, row = await _profile(Session, ns.tech), await _row(Session, ns.tech)
+        async with Session() as s:
+            assert await write_plan(s, plan) == 0
+            await s.commit()
+        assert await _profile(Session, ns.tech) == profile
+        assert await _row(Session, ns.tech) == row

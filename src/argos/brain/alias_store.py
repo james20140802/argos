@@ -29,6 +29,7 @@ from argos.config import settings
 from argos.models.entity import Entity
 from argos.models.entity_alias import AliasRule, EntityAlias
 from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
+from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.tech_item import TechItem
 
 _INSERT_CHUNK = 1000
@@ -64,6 +65,18 @@ async def blocked_alias_pairs(session: AsyncSession) -> frozenset[frozenset[uuid
     return frozenset(frozenset((low, high)) for low, high in rows)
 
 
+async def manual_assigned_ids(session: AsyncSession) -> frozenset[uuid.UUID]:
+    """배정을 사람이 고친 이름 (ARG-317). 배정 표가 없는 옛 DB면 없음."""
+    exists = await session.scalar(text("SELECT to_regclass('public.role_assignments') IS NOT NULL"))
+    if exists is not True:
+        return frozenset()
+    return frozenset(
+        await session.scalars(
+            select(RoleAssignment.entity_id).where(RoleAssignment.source == AssignmentSource.MANUAL)
+        )
+    )
+
+
 async def load_inputs(session: AsyncSession) -> AliasInputs:
     """읽기 전용. 테이블이 아직 없으면 기존 별칭은 비어 있는 것으로 본다."""
     rows = (await session.execute(select(Entity.id, Entity.normalized_key, Entity.name))).all()
@@ -93,6 +106,7 @@ async def load_inputs(session: AsyncSession) -> AliasInputs:
         texts=texts,
         existing=existing,
         blocked=await blocked_alias_pairs(session),
+        manual_assigned=await manual_assigned_ids(session),
     )
 
 

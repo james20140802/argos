@@ -22,7 +22,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from argos.brain.alias_store import blocked_alias_pairs
+from argos.brain.alias_store import blocked_alias_pairs, manual_assigned_ids
 from argos.brain.entity_aliases import find_roots, lowercase_ratios, trusted_vendors
 from argos.brain.entity_frequency import common_names
 from argos.brain.entity_names import canonical_name
@@ -449,6 +449,7 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
     """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다.
 
     계획을 세운 뒤 별칭이 된 이름(떼기를 되돌린 경우 등)은 건너뛴다(ARG-349).
+    계획을 세운 뒤 배정을 사람이 고친 이름은 프로필도 해제도 쓰지 않는다(ARG-317).
 
     "기술 아님"으로 고정된 이름은 프로필·배정 모두 건드리지 않는다(ARG-348).
     """
@@ -471,11 +472,12 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
         .with_for_update(key_share=True)
     )
     skip = await pinned_entity_ids(session) | set(await _alias_map(session))
+    manual = await manual_assigned_ids(session)
     plan = replace(
         plan,
-        profiles=tuple(p for p in plan.profiles if p.entity_id not in skip),
+        profiles=tuple(p for p in plan.profiles if p.entity_id not in skip | manual),
         assignments=tuple(a for a in plan.assignments if a.entity_id not in skip),
-        unassign=tuple(u for u in plan.unassign if u[0] not in skip),
+        unassign=tuple(u for u in plan.unassign if u[0] not in skip | manual),
     )
     now = func.now()
     for p in plan.profiles:

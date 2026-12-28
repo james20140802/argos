@@ -571,3 +571,31 @@ def test_spacing_edges_add_all_pairs_only_for_blocked_buckets():
         (e.a, e.b) for e in plain if e.b.startswith("x")
     ]
     assert {(e.a, e.b) for e in edges} - {(e.a, e.b) for e in plain} == {("abc", "ab c")}
+
+
+# --- ARG-317: 사람이 배정을 고친 이름이 대표로 남는다 -------------------------
+
+
+@pytest.mark.parametrize(
+    "held,canonical",
+    [
+        ((), "abc"),  # 문서가 가장 많은 이름
+        (("ab c",), "ab c"),
+        (("ab c", "a bc"), "abc"),  # 둘 이상이면 원래 규칙
+    ],
+)
+def test_alias_canonical_prefers_the_only_manually_assigned_member(held, canonical):
+    from dataclasses import replace
+
+    keys = ["a bc", "ab c", "abc"]
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts={"abc": 9},
+        texts=(),
+        existing=(),
+    )
+    inputs = replace(inputs, manual_assigned=frozenset(ids[k] for k in held))
+    plan = ea.compute_alias_plan(inputs)
+    assert {link.canonical_key for link in plan.added} == {canonical}
+    assert {link.alias_key for link in plan.added} == set(keys) - {canonical}

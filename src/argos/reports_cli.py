@@ -53,6 +53,16 @@ def run(args: argparse.Namespace) -> int:
     return asyncio.run(_eval(args) if args.eval else _list())
 
 
+def _one_line(value: Any) -> str:
+    """이름·제목의 줄바꿈과 겹친 공백을 접는다."""
+    return " ".join(str(value).split())
+
+
+def _score_line(s: Any) -> str:
+    mark = "맞음" if s.correct else "틀림"
+    return f"{mark}  " + _one_line(f"{s.name}: 신고 {s.reported} / 자동 {s.auto}")
+
+
 def _old_branch(before: dict[str, Any]) -> str:
     previous = before.get("assignment")
     if previous is None:
@@ -65,14 +75,16 @@ def _old_branch(before: dict[str, Any]) -> str:
 
 
 def _line(report: Any, target: str) -> str:
+    target = _one_line(target)
     detail = ""
     if report.kind == ReportKind.WRONG_BRANCH:
         new = report.after.get("branch_name") or "해당 없음"
-        detail = f": {_old_branch(report.before)} → {new}"
+        detail = f": {_one_line(_old_branch(report.before))} → {_one_line(new)}"
     elif report.kind == ReportKind.NOT_SIMILAR:
-        detail = f": 상대 {report.other_name}"
+        detail = f": 상대 {_one_line(report.other_name)}"
     elif report.kind == ReportKind.WRONGLY_MERGED:
-        detail = f": 뗀 이름 {report.other_name}" if report.other_name else ": 기록만"
+        other = report.other_name
+        detail = f": 뗀 이름 {_one_line(other)}" if other else ": 기록만"
     reverted = " (되돌림)" if report.reverted_at is not None else ""
     day = report.reported_at.astimezone().date().isoformat()
     return f"{day}  {_LABELS[report.kind]}  {target}{detail}{reverted}"
@@ -160,15 +172,16 @@ async def _eval(args: argparse.Namespace) -> int:
     plan = await taxonomy_cli._make_plan(tree, inputs, current)
     result = report_eval.score(branch, not_tech, plan, paths)
     for s in [*result.branch, *result.not_tech]:
-        mark = "맞음" if s.correct else "틀림"
-        print(f"{mark}  {s.name}: 신고 {s.reported} / 자동 {s.auto}")
+        print(_score_line(s))
     _print_excluded(excluded + result.excluded)
     for label, scored in (("갈래", result.branch), ("기술 아님", result.not_tech)):
         if scored:
             hits = sum(s.correct for s in scored)
             print(f"{label}: 대상 {len(scored)}개, 맞음 {hits}개 ({hits / len(scored):.0%})")
     if not result.branch and not result.not_tech:
-        print("채점할 신고 없음")
+        # 대상은 있었는데 하나도 못 냈다 — 모델이 내려간 경우다.
+        print("모델이 답하지 못해 채점하지 못했습니다")
+        return EXIT_GENERIC
     return EXIT_OK
 
 

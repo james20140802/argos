@@ -103,11 +103,14 @@ def build_alias_groups(
     doc_counts: Mapping[str, int],
     blocked: frozenset[frozenset[str]] = frozenset(),
     current: Mapping[str, str] | None = None,
+    manual: frozenset[str] = frozenset(),
 ) -> list[AliasGroup]:
     """간선을 union-find로 묶고 묶음마다 대표 이름 하나를 정한다. 결정적이다.
 
     서명이 다른 간선은 받지 않는다 — 어떤 규칙에서 와도 버전이 다르면 합치지 않는다.
-    대표는 문서 수가 가장 많은 이름이고, 동률이면 짧은 키, 그다음 사전순이다.
+    대표는 사람이 배정을 고친 이름(``manual``)이 묶음에 하나뿐이면 그 이름이다 —
+    고친 분류가 대표가 바뀌며 사라지지 않게. 없거나 둘 이상이면 문서 수가 가장 많은
+    이름이고, 동률이면 짧은 키, 그다음 사전순이다.
 
     ``blocked``(사람이 끊은 쌍)는 한 묶음에 들어가지 않는다 — 제3의 이름을 거쳐서도.
     그런 묶음을 만들 간선은 건너뛴다. 이때 ``current``(별칭 -> 지금 대표)로 지금 같은
@@ -156,7 +159,11 @@ def build_alias_groups(
     for names in members.values():
         if len(names) < 2:
             continue
-        canonical = min(names, key=lambda n: (-doc_counts.get(n, 0), len(n), n))
+        held = names & manual
+        canonical = min(
+            held if len(held) == 1 else names,
+            key=lambda n: (-doc_counts.get(n, 0), len(n), n),
+        )
         aliases = tuple(sorted(names - {canonical}))
         rules: dict[str, AliasRule] = {}
         evidence: dict[str, dict[str, object]] = {}
@@ -444,6 +451,8 @@ class AliasInputs:
     existing: Sequence[ExistingAlias]
     # 사람이 "같은 기술이 아니다"로 끊은 쌍(``NotAlias``, ARG-349).
     blocked: frozenset[frozenset[uuid.UUID]] = frozenset()
+    # 배정이 ``Manual``("해당 없음" 포함)인 이름 — 묶음의 대표로 우선한다(ARG-317).
+    manual_assigned: frozenset[uuid.UUID] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -520,6 +529,9 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         inputs.doc_counts,
         blocked,
         current,
+        frozenset(
+            entity_by_id[i].key for i in inputs.manual_assigned if i in entity_by_id
+        ),
     )
 
     desired: dict[uuid.UUID, AliasLink] = {}
