@@ -257,6 +257,80 @@ async def test_judge_relations_end_to_end_saves_and_leaves_events_and_documents_
     assert await _events(session_factory, ids) == events
 
 
+async def test_load_verdict_keys_returns_direction_and_key(session_factory):
+    first, second, third = await _seed(session_factory, 3)
+    assert await _save(session_factory, first, second)
+    assert await _save(session_factory, second, third)
+
+    async with session_factory() as session:
+        keys = await store.load_verdict_keys(session, [first, second])
+
+    assert keys == {(first, second): ("m", "1", "a" * 64)}
+
+
+async def _add_document(factory, event_id: uuid.UUID) -> None:
+    async with factory() as session:
+        vector = [0.0] * 768
+        vector[0], vector[1] = 0.6, 0.8
+        item = TechItem(
+            id=uuid.uuid4(),
+            title="ARG-342 relation item added",
+            source_url=f"{_URL_PREFIX}added",
+            raw_content="body",
+            category=CategoryType.ALPHA,
+            embedding=vector,
+        )
+        session.add(item)
+        await session.flush()
+        session.add(EventDocument(event_id=event_id, tech_item_id=item.id))
+        await session.commit()
+
+
+async def _judge(factory, client):
+    return await judge_relations(
+        factory, config=settings.user.event_detection, client=client
+    )
+
+
+async def test_rerun_end_to_end_keeps_one_row_and_asks_nothing(session_factory):
+    ids = await _seed(session_factory, 3)  # 첫 사건 → 나머지 둘, 두 쌍
+    await _judge(session_factory, _Client())
+    before = {r.to_event_id: (r.id, r.input_sha) for r in await _rows(session_factory, ids)}
+    assert set(before) == set(ids[1:])
+
+    client = _Client()
+    report = await _judge(session_factory, client)
+
+    assert (client.queries, report.asked) == (0, 0)
+    assert report.reused >= 2
+
+    await _add_document(session_factory, ids[2])
+    client = _Client()
+    await _judge(session_factory, client)
+
+    assert client.queries == 1
+    rows = await _rows(session_factory, ids)
+    assert len(rows) == 2
+    after = {r.to_event_id: (r.id, r.input_sha) for r in rows}
+    assert after[ids[1]] == before[ids[1]]
+    assert after[ids[2]][0] == before[ids[2]][0]
+    assert after[ids[2]][1] != before[ids[2]][1]
+
+
+async def test_summary_rewrite_alone_does_not_reask(session_factory):
+    ids = await _seed(session_factory)
+    await _judge(session_factory, _Client())
+    async with session_factory() as session:
+        event = await session.get(TechEvent, ids[1])
+        event.title, event.summary = "ARG-342 relation rewritten", "new summary"
+        await session.commit()
+    client = _Client()
+
+    await _judge(session_factory, client)
+
+    assert client.queries == 0
+
+
 def test_correct_events_judges_in_a_second_event_loop(monkeypatch, capsys):
     """훅을 바꾸지 않은 실제 경로: 첫 루프가 DB를 쓴 뒤 두 번째 루프에서 판정한다."""
     from sqlalchemy import text

@@ -162,6 +162,8 @@ class _World:
         self.save_error: Exception | None = None
         self.table = True
         self.loads = 0
+        self.rows: dict[tuple[uuid.UUID, uuid.UUID], tuple[str, str, str]] = {}
+        self.added_documents: dict[uuid.UUID, tuple[uuid.UUID, ...]] = {}
 
         async def _exists(session):
             return self.table
@@ -178,17 +180,33 @@ class _World:
             }
 
         async def _members(session, ids):
-            return {i: (uuid.UUID(int=1000 + i.int),) for i in ids}
+            return {
+                i: (uuid.UUID(int=1000 + i.int), *self.added_documents.get(i, ()))
+                for i in ids
+            }
+
+        async def _keys(session, ids):
+            return {
+                pair: key
+                for pair, key in self.rows.items()
+                if pair[0] in ids and pair[1] in ids
+            }
 
         async def _save(session, **kwargs):
             if self.save_error is not None:
                 raise self.save_error
             self.saved.append(kwargs)
+            self.rows[(kwargs["from_id"], kwargs["to_id"])] = (
+                kwargs["model"],
+                kwargs["prompt_version"],
+                kwargs["input_sha"],
+            )
             return True
 
         monkeypatch.setattr(store, "relation_table_exists", _exists)
         monkeypatch.setattr(store, "load_event_texts", _texts)
         monkeypatch.setattr(store, "load_member_ids", _members)
+        monkeypatch.setattr(store, "load_verdict_keys", _keys)
         monkeypatch.setattr(store, "save_verdict", _save)
         monkeypatch.setattr(event_relation_store, "load_event_features", _features)
 
@@ -224,6 +242,7 @@ async def test_asks_at_most_max_pairs_in_order_and_defers_rest(world):
 
     for _ in range(2):
         world.saved.clear()
+        world.rows.clear()
         client = _Client()
         report = await world.run(client, relation_judge_max_pairs=2)
         assert world.asked() == expected[:2]
@@ -320,6 +339,151 @@ async def test_infra_error_stops_keeps_saved_and_unloads(world):
     assert client.unloads == ["small"]
 
 
+def _infra_error(cause: Exception) -> OllamaInfraError:
+    error = OllamaInfraError(str(cause))
+    error.__cause__ = cause
+    return error
+
+
+def _candidate_order(world) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    return [
+        (p.earlier.event_id, p.later.event_id)
+        for p in eligible_pairs(world.events, min_gap_days=1.0, lookback_days=90.0)
+    ]
+
+
+async def test_first_timeout_skips_pair_second_stops(world):
+    world.events = _five_pairs()
+    slow = _infra_error(httpx.ReadTimeout("slow"))
+    ok = _answer("SEQUEL", "이어진다.")
+
+    client = _Client([slow])
+    report = await world.run(client)
+
+    assert len(client.queries) == 5
+    assert world.asked() == _candidate_order(world)[1:]
+    assert (report.asked, report.timed_out, report.failure) == (4, 1, None)
+
+    world.saved.clear()
+    world.rows.clear()
+    client = _Client([slow, ok, slow])
+    report = await world.run(client)
+
+    assert len(client.queries) == 3
+    assert len(world.saved) == 1
+    assert (report.asked, report.timed_out) == (1, 1)
+    assert report.failure == "모델 응답 시간 초과"
+    assert client.unloads == ["small"]
+
+
+# --- 재사용 (ARG-343) --------------------------------------------------------
+
+
+async def test_second_run_asks_nothing_and_counts_reused(world):
+    world.events = _five_pairs()
+    first = await world.run(_Client())
+    world.saved.clear()
+    client = _Client()
+
+    report = await world.run(client)
+
+    assert (first.asked, first.reused) == (5, 0)
+    assert (report.candidates, report.asked, report.reused) == (5, 0, 5)
+    assert client.queries == [] and client.unloads == []
+
+
+async def test_not_follows_verdict_is_reused(world):
+    world.events = _five_pairs()[:2]
+    await world.run(_Client([_answer("UNRELATED", "회사만 같다.")]))
+    client = _Client()
+
+    report = await world.run(client)
+
+    assert client.queries == []
+    assert report.reused == 1
+
+
+async def test_added_document_reasks_only_pairs_of_that_event(world):
+    world.events = _five_pairs()
+    await world.run(_Client())
+    world.saved.clear()
+    changed = uuid.UUID(int=3)
+    world.added_documents[changed] = (uuid.UUID(int=2000),)
+
+    report = await world.run(_Client())
+
+    assert world.asked() == [(uuid.UUID(int=1), changed)]
+    assert (report.asked, report.reused) == (1, 4)
+
+
+@pytest.mark.parametrize("changed", ["model", "prompt_version"])
+async def test_changed_model_or_prompt_version_reasks(world, monkeypatch, changed):
+    from argos.config import settings
+
+    world.events = _five_pairs()
+    await world.run(_Client())
+    world.saved.clear()
+    if changed == "model":
+        monkeypatch.setattr(settings.user.ollama, "model_triage", "other-model")
+    else:
+        monkeypatch.setattr(judge, "PROMPT_VERSION", "test-next")
+
+    report = await world.run(_Client())
+
+    assert (report.asked, report.reused) == (5, 0)
+
+
+async def test_reused_pairs_do_not_use_the_cap(world):
+    world.events = _five_pairs()
+    first = await world.run(_Client(), relation_judge_max_pairs=3)
+    world.saved.clear()
+
+    report = await world.run(_Client(), relation_judge_max_pairs=3)
+
+    assert (first.asked, first.deferred) == (3, 2)
+    assert world.asked() == _candidate_order(world)[3:]
+    assert (report.asked, report.reused, report.deferred) == (2, 3, 0)
+
+
+async def test_reask_failure_or_unreadable_keeps_old_row(world):
+    world.events = _five_pairs()[:2]
+    await world.run(_Client())
+    rows = dict(world.rows)
+    world.saved.clear()
+    world.added_documents[uuid.UUID(int=2)] = (uuid.UUID(int=2000),)
+
+    for answer in ("maybe", OllamaInfraError("down")):
+        client = _Client([answer])
+        await world.run(client)
+        assert len(client.queries) == 1
+
+    assert world.saved == []
+    assert world.rows == rows
+
+
+async def test_reused_pair_with_unnamed_event_counts_as_reused(world):
+    world.events = _five_pairs()
+    await world.run(_Client())
+    world.unnamed = {uuid.UUID(int=2)}
+
+    report = await world.run(_Client())
+
+    assert (report.reused, report.unnamed, report.asked) == (5, 0, 0)
+
+
+async def test_reversed_row_is_not_reused(world):
+    world.events = _five_pairs()[:2]
+    await world.run(_Client())
+    ((from_id, to_id), key), = world.rows.items()
+    world.rows = {(to_id, from_id): key}
+    world.saved.clear()
+
+    report = await world.run(_Client())
+
+    assert world.asked() == [(from_id, to_id)]
+    assert report.reused == 0
+
+
 @pytest.mark.parametrize(
     "cause, reason",
     [
@@ -329,15 +493,15 @@ async def test_infra_error_stops_keeps_saved_and_unloads(world):
     ],
 )
 async def test_timeout_is_reported_apart_from_connection_failure(world, cause, reason):
-    error = OllamaInfraError(str(cause))
-    error.__cause__ = cause
+    error = _infra_error(cause)
     world.events = _five_pairs()
-    client = _Client([error])
+    # 시간 초과는 두 번째에서 멈추고, 연결 실패는 첫 번째에서 멈춘다.
+    client = _Client([error, error])
 
     report = await world.run(client)
 
     assert report.failure == reason
-    assert len(client.queries) == 1
+    assert len(client.queries) == (2 if reason == "모델 응답 시간 초과" else 1)
     assert client.unloads == ["small"]
 
 
@@ -427,14 +591,16 @@ async def test_queries_are_exclusive_small_role(world):
 def test_format_report_lines():
     report = judge.RelationJudgeReport(
         model="m", candidates=9, asked=5, follows=2, not_follows=2,
-        unreadable=1, unnamed=3, deferred=1, elapsed_s=12.4,
+        unreadable=1, unnamed=3, deferred=1, elapsed_s=12.4, reused=4,
     )
     assert judge.format_report(report) == [
-        "이어진 사건 판정: 후보 9쌍, 물음 5쌍",
+        "이어진 사건 판정: 후보 9쌍, 물음 5쌍, 재사용 4쌍",
         "  이어짐 2건, 이어지지 않음 2건, 알아볼 수 없는 답 1건",
         "  다음 실행으로 넘김 1쌍, 이름 대기 3쌍",
         "  모델 m, 12초",
     ]
+    slow = judge.RelationJudgeReport(model="m", timed_out=1)
+    assert judge.format_report(slow)[-1] == "  응답 시간 초과 1쌍은 다음 실행에서 다시 물음"
     stale = judge.RelationJudgeReport(model="m", stale=2)
     assert judge.format_report(stale)[-1] == "  그 사이 바뀐 사건 2쌍은 저장하지 않음"
     failed = judge.RelationJudgeReport(

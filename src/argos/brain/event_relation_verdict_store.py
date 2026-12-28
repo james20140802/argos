@@ -20,6 +20,9 @@ from argos.models.event_relation import EventRelation, RelationVerdict
 from argos.models.tech_event import TechEvent
 
 
+VerdictKey = tuple[str, str, str]  # (model, prompt_version, input_sha)
+
+
 @dataclass(frozen=True)
 class EventText:
     title: str
@@ -79,6 +82,32 @@ async def load_member_ids(
     for event_id, item_id in rows:
         members[event_id].append(item_id)
     return {event_id: tuple(sorted(items)) for event_id, items in members.items()}
+
+
+async def load_verdict_keys(
+    session: AsyncSession, event_ids: Iterable[uuid.UUID]
+) -> dict[tuple[uuid.UUID, uuid.UUID], VerdictKey]:
+    """저장된 판정의 ``(from, to)`` → 키. 양끝이 모두 ``event_ids``에 든 줄만."""
+    ids = list(event_ids)
+    rows = await session.execute(
+        select(
+            EventRelation.from_event_id,
+            EventRelation.to_event_id,
+            EventRelation.model,
+            EventRelation.prompt_version,
+            EventRelation.input_sha,
+        ).where(
+            EventRelation.from_event_id.in_(ids), EventRelation.to_event_id.in_(ids)
+        )
+    )
+    return {
+        (row.from_event_id, row.to_event_id): (
+            row.model,
+            row.prompt_version,
+            row.input_sha,
+        )
+        for row in rows
+    }
 
 
 def members_sha(earlier: Sequence[uuid.UUID], later: Sequence[uuid.UUID]) -> str:
