@@ -25,12 +25,21 @@ from argos.models.classification_report import ClassificationReport, ReportKind
 from argos.models.entity import Entity
 from argos.models.entity_alias import EntityAlias
 from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
+from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.role_branch import RoleBranch
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
 
 # role_assignments.unclassified_reason (String(40)) — 사람이 "해당 없음"을 골랐다.
 REPORTED_NONE = "ReportedNone"
+# technology_profiles.not_tech_reason (String(40)) — 사람이 "기술 아님"을 눌렀다.
+REPORTED_NOT_TECH = "Reported"
+
+# 되돌릴 수 있는 프로필 칸 전부(id·entity_id·생성 시각 제외).
+_PROFILE_COLUMNS = (
+    "verdict", "not_tech_reason", "kind", "description", "role_en",
+    "described_doc_count", "described_at", "model",
+)
 
 
 class ReportError(Exception):
@@ -98,6 +107,84 @@ async def _upsert_assignment(
     )
 
 
+async def _snapshot_profile(session: AsyncSession, entity_id: uuid.UUID) -> dict | None:
+    """프로필의 모든 칸(JSON에 담을 수 있는 값). 행이 없으면 ``None``."""
+    row = (
+        await session.execute(
+            select(*(getattr(TechnologyProfile, c) for c in _PROFILE_COLUMNS))
+            .where(TechnologyProfile.entity_id == entity_id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    snap = dict(zip(_PROFILE_COLUMNS, row))
+    snap["verdict"] = TechVerdict(snap["verdict"]).value
+    if snap["described_at"] is not None:
+        snap["described_at"] = snap["described_at"].isoformat()
+    return snap
+
+
+async def _restore_profile(
+    session: AsyncSession, entity_id: uuid.UUID, snap: dict | None
+) -> None:
+    if snap is None:
+        await session.execute(
+            delete(TechnologyProfile).where(TechnologyProfile.entity_id == entity_id)
+        )
+        return
+    values = {c: snap[c] for c in _PROFILE_COLUMNS}
+    values["verdict"] = TechVerdict(values["verdict"])
+    if values["described_at"] is not None:
+        values["described_at"] = datetime.fromisoformat(values["described_at"])
+    stmt = pg_insert(TechnologyProfile).values(id=uuid.uuid4(), entity_id=entity_id, **values)
+    await session.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[TechnologyProfile.entity_id],
+            set_={**values, "updated_at": func.now()},
+        )
+    )
+
+
+async def _snapshot_assignment(session: AsyncSession, entity_id: uuid.UUID) -> dict | None:
+    """배정 행(JSON에 담을 수 있는 값, 갈래 이름 포함). 행이 없으면 ``None``."""
+    current = await _current_assignment(session, entity_id)
+    if current is None:
+        return None
+    branch = await _branch_row(session, current.branch_id)
+    return {
+        "branch_id": str(current.branch_id) if current.branch_id else None,
+        "branch_name": branch.name if branch else None,
+        "source": current.source.value,
+        "unclassified_reason": current.unclassified_reason,
+        "evidence": current.evidence,
+        "assigned_at": current.assigned_at.isoformat(),
+        "run_id": str(current.run_id) if current.run_id else None,
+    }
+
+
+async def _restore_assignment(
+    session: AsyncSession, entity_id: uuid.UUID, snap: dict | None
+) -> None:
+    branch_id = uuid.UUID(snap["branch_id"]) if snap and snap["branch_id"] else None
+    # 직전 갈래가 그 사이 지워졌으면 행을 없애 자동 배정 대상으로 돌린다.
+    if snap is None or (branch_id is not None and await _branch_row(session, branch_id) is None):
+        await session.execute(delete(RoleAssignment).where(RoleAssignment.entity_id == entity_id))
+        return
+    await _upsert_assignment(
+        session,
+        entity_id,
+        dict(
+            branch_id=branch_id,
+            source=AssignmentSource(snap["source"]),
+            unclassified_reason=snap["unclassified_reason"],
+            evidence=snap["evidence"],
+            assigned_at=datetime.fromisoformat(snap["assigned_at"]),
+            run_id=uuid.UUID(snap["run_id"]) if snap["run_id"] else None,
+        ),
+    )
+
+
 async def report_wrong_branch(
     session: AsyncSession, entity_id: uuid.UUID, branch_id: uuid.UUID | None
 ) -> uuid.UUID:
@@ -124,23 +211,12 @@ async def report_wrong_branch(
             "parent_name": parent.name if parent else None,
         }
 
-    current = await _current_assignment(session, entity_id)
-    before: dict[str, Any] = {"assignment": None}
+    previous = await _snapshot_assignment(session, entity_id)
+    before: dict[str, Any] = {"assignment": previous}
+    # '기사에서 함께 나열됨'은 사실 증거라 남기고, 옛 갈래를 고른 이유는 버린다.
     neighbors: list = []
-    if current is not None:
-        old_branch = await _branch_row(session, current.branch_id)
-        before["assignment"] = {
-            "branch_id": str(current.branch_id) if current.branch_id else None,
-            "branch_name": old_branch.name if old_branch else None,
-            "source": current.source.value,
-            "unclassified_reason": current.unclassified_reason,
-            "evidence": current.evidence,
-            "assigned_at": current.assigned_at.isoformat(),
-            "run_id": str(current.run_id) if current.run_id else None,
-        }
-        # '기사에서 함께 나열됨'은 사실 증거라 남기고, 옛 갈래를 고른 이유는 버린다.
-        if isinstance(current.evidence, dict):
-            neighbors = current.evidence.get("neighbors") or []
+    if previous is not None and isinstance(previous["evidence"], dict):
+        neighbors = previous["evidence"].get("neighbors") or []
 
     await _upsert_assignment(
         session,
@@ -175,26 +251,7 @@ async def report_wrong_branch(
 async def _restore_wrong_branch(session: AsyncSession, report: ClassificationReport) -> None:
     if report.entity_id is None:
         raise ReportError("이 기술이 더 이상 없어 되돌릴 수 없어요.")
-    prev = report.before.get("assignment")
-    branch_id = uuid.UUID(prev["branch_id"]) if prev and prev["branch_id"] else None
-    # 직전 갈래가 그 사이 지워졌으면 행을 없애 자동 배정 대상으로 돌린다.
-    if prev is None or (branch_id is not None and await _branch_row(session, branch_id) is None):
-        await session.execute(
-            delete(RoleAssignment).where(RoleAssignment.entity_id == report.entity_id)
-        )
-        return
-    await _upsert_assignment(
-        session,
-        report.entity_id,
-        dict(
-            branch_id=branch_id,
-            source=AssignmentSource(prev["source"]),
-            unclassified_reason=prev["unclassified_reason"],
-            evidence=prev["evidence"],
-            assigned_at=datetime.fromisoformat(prev["assigned_at"]),
-            run_id=uuid.UUID(prev["run_id"]) if prev["run_id"] else None,
-        ),
-    )
+    await _restore_assignment(session, report.entity_id, report.before.get("assignment"))
 
 
 async def _open_not_similar_report(
@@ -292,16 +349,90 @@ async def _restore_not_similar(session: AsyncSession, report: ClassificationRepo
     )
 
 
+async def report_not_technology(session: AsyncSession, entity_id: uuid.UUID) -> uuid.UUID:
+    """"이건 기술이 아니에요" — 이름을 고정하고 판정을 바꾸고 배정을 없앤다. 커밋한다.
+
+    이미 고정되어 유효한 신고가 있으면 그 id를 돌려준다.
+    """
+    entity = (await _lock_entities(session, [entity_id])).get(entity_id)
+    is_alias = await session.scalar(
+        select(EntityAlias.alias_entity_id).where(EntityAlias.alias_entity_id == entity_id)
+    )
+    profile = await _snapshot_profile(session, entity_id)
+    if entity is None or is_alias is not None or profile is None:
+        raise ReportError("이 기술은 신고할 수 없어요.")
+    if profile["verdict"] != TechVerdict.TECHNOLOGY.value:
+        existing = await session.scalar(
+            select(ClassificationReport.id)
+            .join(NotTechnologyPin, NotTechnologyPin.entity_id == ClassificationReport.entity_id)
+            .where(
+                ClassificationReport.entity_id == entity_id,
+                ClassificationReport.kind == ReportKind.NOT_TECHNOLOGY,
+                ClassificationReport.reverted_at.is_(None),
+            )
+            .order_by(ClassificationReport.reported_at.desc())
+            .limit(1)
+        )
+        if existing is None:
+            raise ReportError("이 기술은 신고할 수 없어요.")
+        await session.commit()  # 잠금을 푼다
+        return existing
+
+    assignment = await _snapshot_assignment(session, entity_id)
+    await session.execute(
+        pg_insert(NotTechnologyPin)
+        .values(id=uuid.uuid4(), entity_id=entity_id)
+        .on_conflict_do_nothing()
+    )
+    await _restore_profile(
+        session,
+        entity_id,
+        {**profile, "verdict": TechVerdict.NOT_TECHNOLOGY.value, "not_tech_reason": REPORTED_NOT_TECH},
+    )
+    await _restore_assignment(session, entity_id, None)
+    report_id = uuid.uuid4()
+    session.add(
+        ClassificationReport(
+            id=report_id,
+            kind=ReportKind.NOT_TECHNOLOGY,
+            entity_id=entity_id,
+            target_name=entity.name,
+            before={"profile": profile, "assignment": assignment},
+            after={"verdict": TechVerdict.NOT_TECHNOLOGY.value},
+            reported_at=func.clock_timestamp(),
+        )
+    )
+    await session.commit()
+    return report_id
+
+
+async def _restore_not_technology(session: AsyncSession, report: ClassificationReport) -> None:
+    if report.entity_id is None:
+        raise ReportError("이 기술이 더 이상 없어 되돌릴 수 없어요.")
+    await session.execute(
+        delete(NotTechnologyPin).where(NotTechnologyPin.entity_id == report.entity_id)
+    )
+    await _restore_profile(session, report.entity_id, report.before.get("profile"))
+    await _restore_assignment(session, report.entity_id, report.before.get("assignment"))
+
+
 Restorer = Callable[[AsyncSession, ClassificationReport], Awaitable[None]]
 
 _RESTORERS: dict[ReportKind, Restorer] = {
     ReportKind.WRONG_BRANCH: _restore_wrong_branch,
     ReportKind.NOT_SIMILAR: _restore_not_similar,
+    ReportKind.NOT_TECHNOLOGY: _restore_not_technology,
 }
+
+# 배정을 함께 바꾸는 종류들 — 되돌리기 순서를 서로 따진다.
+_ASSIGNMENT_KINDS = (ReportKind.WRONG_BRANCH, ReportKind.NOT_TECHNOLOGY)
 
 
 async def _has_newer_report(session: AsyncSession, report: ClassificationReport) -> bool:
-    """같은 대상·같은 종류의 되돌리지 않은 더 새로운 신고가 있나."""
+    """같은 대상의 상태를 다시 바꾼, 되돌리지 않은 더 새로운 신고가 있나.
+
+    같은 종류만 본다. 단 배정을 바꾸는 종류(``_ASSIGNMENT_KINDS``)는 서로도 본다.
+    """
     targets = (
         (ClassificationReport.entity_id, report.entity_id),
         (ClassificationReport.other_entity_id, report.other_entity_id),
@@ -310,11 +441,12 @@ async def _has_newer_report(session: AsyncSession, report: ClassificationReport)
     # 대상이 모두 지워졌으면 '같은 대상'을 가릴 수 없다.
     if all(value is None for _col, value in targets):
         return False
+    kinds = _ASSIGNMENT_KINDS if report.kind in _ASSIGNMENT_KINDS else (report.kind,)
     found = await session.scalar(
         select(ClassificationReport.id)
         .where(
             ClassificationReport.id != report.id,
-            ClassificationReport.kind == report.kind,
+            ClassificationReport.kind.in_(kinds),
             ClassificationReport.reverted_at.is_(None),
             *(col.is_not_distinct_from(value) for col, value in targets),
             or_(

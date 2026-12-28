@@ -4,5 +4,6 @@
   <div class="more-menu__panel">
     <button type="button" class="more-menu__item" data-report-action hx-get="/tech/{{ tech.entity_id }}/report/branch" hx-target="#report-panel" hx-swap="innerHTML">분류가 틀렸어요</button>
     <div id="report-panel"></div>
+    <button type="button" class="more-menu__item" data-report-action hx-post="/tech/{{ tech.entity_id }}/report/not-tech" hx-swap="none" hx-sync="closest .more-menu:drop" hx-disabled-elt="this">이건 기술이 아니에요</button>
   </div>
 </details>

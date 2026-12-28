@@ -1,6 +1,7 @@
 """ARG-346: 기술 페이지 "분류가 틀렸어요" 라우트·템플릿. DB 없음."""
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import replace
@@ -41,6 +42,8 @@ class _World:
         self.calls: list = []
         self.neighbor_id = uuid.uuid4()
         self.blocked: list = []
+        self.not_tech: list = []
+        self.kind = None
         self.report_entity_id = self.entity_id
         self.aliases: dict = {}  # 저장된 id -> 그 사이 바뀐 대표 id
         self.undone: list = []
@@ -111,6 +114,12 @@ def _client(monkeypatch, world: _World) -> TestClient:
         world.path = () if branch_id is None else (world.parent, world.new)
         return world.report_id
 
+    async def _not_tech(session, entity_id):
+        if world.fail:
+            raise world.fail
+        world.not_tech.append(entity_id)
+        return world.report_id
+
     async def _undo(session, report_id):
         if world.fail:
             raise world.fail
@@ -118,7 +127,11 @@ def _client(monkeypatch, world: _World) -> TestClient:
         world.path = (world.parent, world.old)
         other = world.neighbor_id if world.report_entity_id == world.entity_id else world.entity_id
         return type(
-            "R", (), {"entity_id": world.report_entity_id, "other_entity_id": other}
+            "R", (), {
+                "entity_id": world.report_entity_id,
+                "other_entity_id": other,
+                "kind": world.kind,
+            }
         )()
 
     for name, fake in (
@@ -130,6 +143,7 @@ def _client(monkeypatch, world: _World) -> TestClient:
         ("fetch_current_choice", _current),
         ("report_wrong_branch", _report),
         ("report_not_similar", _block),
+        ("report_not_technology", _not_tech),
         ("undo_report", _undo),
     ):
         monkeypatch.setattr(f"argos.web.app.{name}", fake)
@@ -411,6 +425,78 @@ def test_report_line_is_scrolled_into_view_clear_of_chrome():
     static = Path(__file__).parents[2] / "src/argos/web/static"
     js = (static / "js/report-menu.js").read_text()
     assert 'scrollIntoView({ block: "nearest" })' in js
-    assert js.count("reveal(") == 4  # 정의 + 확인 · 서버 오류 · 전송 실패
+    assert js.count("reveal(") == 6  # 정의 + 확인 · 서버 오류 · 전송 실패 · 도착 화면의 확인 · 오류
     css = (static / "css/argos.css").read_text()
     assert re.search(r"\.report-flash__line \{ scroll-margin: [^}]*safe-area-inset-top", css)
+
+
+# --- ARG-348: "이건 기술이 아니에요" -------------------------------------------
+
+
+def _not_tech_url(world) -> str:
+    return f"/tech/{world.entity_id}/report/not-tech"
+
+
+def _trigger(resp) -> dict:
+    raw = resp.headers["HX-Trigger"]
+    assert raw.isascii()
+    return json.loads(raw)
+
+
+def test_menu_has_not_technology_item(monkeypatch):
+    w = _World()
+    body = _client(monkeypatch, w).get(f"/tech/{w.entity_id}").text
+    button = _button(body, "/report/not-tech")
+    for needle in (
+        f'hx-post="{_not_tech_url(w)}"', 'class="more-menu__item"', "data-report-action",
+        'hx-swap="none"', 'hx-sync="closest .more-menu:drop"', 'hx-disabled-elt="this"',
+        "이건 기술이 아니에요",
+    ):
+        assert needle in button, needle
+
+
+def test_post_not_tech_returns_leave_trigger(monkeypatch):
+    w = _World()
+    resp = _client(monkeypatch, w).post(_not_tech_url(w))
+    assert resp.status_code == 200 and resp.text == ""
+    assert _trigger(resp) == {
+        "report:leave": {"message": "반영했어요", "undo_url": f"/reports/{w.report_id}/undo"}
+    }
+    assert resp.headers["HX-Reswap"] == "none"
+    assert "HX-Retarget" not in resp.headers
+    assert w.not_tech == [w.entity_id]
+
+
+def test_not_tech_failure_keeps_page_and_shows_one_line(monkeypatch):
+    from argos.services.classification_report import ReportError
+
+    for exc, message in ((RuntimeError("secret boom"), GENERIC), (ReportError("이유 한 줄"), "이유 한 줄")):
+        w = _World()
+        w.fail = exc
+        resp = _client(monkeypatch, w).post(_not_tech_url(w))
+        _assert_one_line(resp, message)
+        assert "secret boom" not in resp.text and "HX-Trigger" not in resp.headers
+        assert w.session.rollbacks >= 1
+    w = _World()
+    resp = _client(monkeypatch, w).post("/tech/not-a-uuid/report/not-tech")
+    _assert_one_line(resp, "이 기술을 찾을 수 없어요.")
+    assert w.not_tech == []
+
+
+def test_undo_of_not_tech_returns_undone_trigger_without_page(monkeypatch):
+    from argos.models.classification_report import ReportKind
+
+    w = _World()
+    w.kind = ReportKind.NOT_TECHNOLOGY
+    resp = _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo")
+    assert resp.status_code == 200 and resp.text == ""
+    assert _trigger(resp) == {"report:undone": {"message": "되돌렸어요"}}
+    assert w.undone == [w.report_id]
+
+
+def test_base_has_app_flash_slot(monkeypatch):
+    w = _World()
+    body = _client(monkeypatch, w).get(f"/tech/{w.entity_id}").text
+    slot = '<div id="app-flash" aria-live="polite"></div>'
+    assert slot in body
+    assert body.index("<main") < body.index(slot) < body.index('id="tech-page"')

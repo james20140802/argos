@@ -534,3 +534,355 @@ async def test_not_similar_rejects_self_alias_not_technology_and_unknown() -> No
             assert err.value.message == "이 기술은 신고할 수 없어요."
         assert await _blocks(Session, ns) == []
         assert await _reports(Session, ns.tech) == []
+
+
+# --- ARG-348: "이건 기술이 아니에요" -------------------------------------------
+
+DESCRIBED_AT = datetime(2026, 1, 3, 4, 5, 6, 7000, tzinfo=timezone.utc)
+
+
+async def _full_profile(Session, entity_id) -> None:
+    """프로필의 모든 칸을 채운다 — 되돌리기가 그대로 복원하는지 보려고."""
+    from sqlalchemy import update
+
+    from argos.models.technology_profile import TechnologyProfile
+
+    async with Session() as s:
+        await s.execute(
+            update(TechnologyProfile)
+            .where(TechnologyProfile.entity_id == entity_id)
+            .values(
+                not_tech_reason=None, kind="framework", description="설명 한 줄", role_en="role",
+                described_doc_count=7, described_at=DESCRIBED_AT, model="test-model",
+            )
+        )
+        await s.commit()
+
+
+async def _profile(Session, entity_id):
+    from sqlalchemy import select
+
+    from argos.models.technology_profile import TechnologyProfile as P
+
+    async with Session() as s:
+        row = (
+            await s.execute(
+                select(
+                    P.verdict, P.not_tech_reason, P.kind, P.description, P.role_en,
+                    P.described_doc_count, P.described_at, P.model,
+                ).where(P.entity_id == entity_id)
+            )
+        ).one_or_none()
+    return None if row is None else tuple(row)
+
+
+async def _pins(Session, ns) -> set:
+    from sqlalchemy import select
+
+    from argos.models.not_technology_pin import NotTechnologyPin
+
+    async with Session() as s:
+        return set(
+            await s.scalars(
+                select(NotTechnologyPin.entity_id).where(
+                    NotTechnologyPin.entity_id.in_(ns.entity_ids)
+                )
+            )
+        )
+
+
+async def _not_tech(Session, entity_id):
+    from argos.services.classification_report import report_not_technology
+
+    async with Session() as s:
+        return await report_not_technology(s, entity_id)
+
+
+async def _add_event(Session, ns) -> uuid.UUID:
+    """``tech``를 언급한 문서가 든 사건 하나. 문서를 지우면 연결도 함께 지워진다."""
+    from sqlalchemy import select
+
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.event_document import EventDocument
+    from argos.models.tech_event import TechEvent
+
+    async with Session() as s:
+        event = TechEvent(title=f"zzarg346 event {ns.sfx}", occurred_at=ASSIGNED_AT)
+        s.add(event)
+        await s.flush()
+        item = await s.scalar(
+            select(DocumentEntity.tech_item_id).where(DocumentEntity.entity_id == ns.tech)
+        )
+        s.add(EventDocument(event_id=event.id, tech_item_id=item))
+        await s.commit()
+        return event.id
+
+
+async def _delete_event(Session, event_id) -> None:
+    from sqlalchemy import delete
+
+    from argos.models.tech_event import TechEvent
+
+    async with Session() as s:
+        await s.execute(delete(TechEvent).where(TechEvent.id == event_id))
+        await s.commit()
+
+
+async def _visible(Session, ns, other, event_id) -> tuple:
+    """(기술 페이지, 사건 칩, 갈래 목록, 상대의 비슷한 역할)에 ``tech``가 보이는가."""
+    from argos.web.services.technology import (
+        fetch_branch_page,
+        fetch_event_tech_chips,
+        fetch_tech_page,
+    )
+
+    async with Session() as s:
+        page = await fetch_tech_page(s, ns.tech)
+        chips = await fetch_event_tech_chips(s, [event_id])
+        branch = await fetch_branch_page(s, ns.a)
+    return (
+        page is not None,
+        ns.tech in {c.entity_id for c in chips.get(event_id, [])},
+        ns.tech in {t.entity_id for g in branch.groups for t in g.techs},
+        ns.tech in await _similar_ids(Session, other),
+    )
+
+
+async def test_not_technology_pins_hides_page_chip_branch_and_similar() -> None:
+    from argos.models.classification_report import ReportKind
+    from argos.models.technology_profile import TechVerdict
+    from argos.services.classification_report import REPORTED_NOT_TECH
+
+    async with _seeded() as (Session, ns):
+        other = await _add_tech(Session, ns, "other")
+        event_id = await _add_event(Session, ns)
+        try:
+            assert await _visible(Session, ns, other, event_id) == (True,) * 4
+            rid = await _not_tech(Session, ns.tech)
+            assert await _visible(Session, ns, other, event_id) == (False,) * 4
+            assert await _pins(Session, ns) == {ns.tech}
+            assert (await _profile(Session, ns.tech))[:2] == (
+                TechVerdict.NOT_TECHNOLOGY, REPORTED_NOT_TECH,
+            )
+            assert await _row(Session, ns.tech) is None
+            (rep,) = await _reports(Session, ns.tech)
+            assert rep.id == rid and rep.kind == ReportKind.NOT_TECHNOLOGY
+            assert rep.target_name == ns.name and rep.reverted_at is None
+            assert rep.after == {"verdict": "NotTechnology"}
+            assert set(rep.before) == {"profile", "assignment"}
+            # 오래된 화면에서 또 눌러도 유효 신고는 하나다.
+            assert await _not_tech(Session, ns.tech) == rid
+            assert len(await _reports(Session, ns.tech)) == 1
+            await _undo(Session, rid)
+            assert await _visible(Session, ns, other, event_id) == (True,) * 4
+        finally:
+            await _delete_event(Session, event_id)
+
+
+async def test_not_technology_undo_restores_profile_and_assignment_exactly() -> None:
+    async with _seeded() as (Session, ns):
+        await _full_profile(Session, ns.tech)
+        profile, row = await _profile(Session, ns.tech), await _row(Session, ns.tech)
+        rid = await _not_tech(Session, ns.tech)
+        report = await _undo(Session, rid)
+        assert report.reverted_at is not None
+        assert await _profile(Session, ns.tech) == profile
+        assert await _row(Session, ns.tech) == row
+        assert await _pins(Session, ns) == set()
+        assert ns.tech in await _targets(Session)
+        # 되돌린 뒤에는 새 신고가 된다.
+        assert await _not_tech(Session, ns.tech) != rid
+
+
+async def test_not_technology_undo_restores_manual_assignment() -> None:
+    async with _seeded() as (Session, ns):
+        await _report(Session, ns.tech, ns.b)
+        manual = await _row(Session, ns.tech)
+        rid = await _not_tech(Session, ns.tech)
+        assert await _row(Session, ns.tech) is None
+        await _undo(Session, rid)
+        assert await _row(Session, ns.tech) == manual
+
+
+async def test_not_technology_undo_when_previous_branch_was_deleted() -> None:
+    from sqlalchemy import delete
+
+    from argos.models.role_branch import RoleBranch
+
+    async with _seeded() as (Session, ns):
+        rid = await _not_tech(Session, ns.tech)
+        async with Session() as s:
+            await s.execute(delete(RoleBranch).where(RoleBranch.id == ns.a))
+            await s.commit()
+        await _undo(Session, rid)
+        assert await _row(Session, ns.tech) is None
+        assert await _pins(Session, ns) == set()
+
+
+async def test_older_wrong_branch_undo_refused_after_not_technology() -> None:
+    from argos.services.classification_report import ReportError
+
+    async with _seeded() as (Session, ns):
+        older = await _report(Session, ns.tech, ns.b)
+        newer = await _not_tech(Session, ns.tech)
+        with pytest.raises(ReportError) as err:
+            await _undo(Session, older)
+        assert err.value.message == "그 뒤에 다시 신고해서 되돌릴 수 없어요."
+        assert await _row(Session, ns.tech) is None
+        assert await _pins(Session, ns) == {ns.tech}
+        # 나중 것을 되돌리면 앞의 것도 되돌릴 수 있다.
+        await _undo(Session, newer)
+        await _undo(Session, older)
+        assert (await _row(Session, ns.tech))[0] == ns.a
+
+
+async def test_not_technology_rejects_alias_non_technology_and_unknown() -> None:
+    from argos.services.classification_report import ReportError
+
+    async with _seeded() as (Session, ns):
+        for eid in (ns.alias, ns.company, uuid.uuid4()):
+            with pytest.raises(ReportError) as err:
+                await _not_tech(Session, eid)
+            assert err.value.message == "이 기술은 신고할 수 없어요."
+        assert await _pins(Session, ns) == set()
+
+
+async def test_pinned_name_is_not_a_target_even_with_all_and_names() -> None:
+    from argos.brain.tech_classify_store import load_name_rows, pinned_entity_ids, select_targets
+
+    async with _seeded() as (Session, ns):
+        await _not_tech(Session, ns.tech)
+        async with Session() as s:
+            assert ns.tech in await pinned_entity_ids(s)
+            rows = await load_name_rows(s)
+        (row,) = [r for r in rows if r.entity_id == ns.tech]
+        assert row.pinned
+        cfg = TaxonomyConfig(min_documents=1)
+        # --all, --name(그 이름만 넘기고 all_names), 하루 배치 모두.
+        assert ns.tech not in await _targets(Session)
+        assert select_targets([row], cfg, all_names=True) == []
+        assert select_targets([row], cfg) == []
+
+
+def _overwrite_plan(entity_id, branch_id):
+    from argos.brain.tech_classify import AssignmentWrite, AssignPlan, ProfileWrite
+    from argos.models.technology_profile import TechVerdict
+
+    return AssignPlan(
+        run_id=uuid.uuid4(),
+        profiles=(ProfileWrite(entity_id, "k", "d", TechVerdict.TECHNOLOGY, description="새 설명"),),
+        assignments=(
+            AssignmentWrite(
+                entity_id=entity_id, key="k", display="d", branch_id=str(branch_id),
+                leaf_path=None, unclassified_reason=None, evidence={},
+            ),
+        ),
+    )
+
+
+async def test_write_plan_made_before_the_report_does_not_overwrite_pin() -> None:
+    from argos.brain.tech_classify_store import write_plan
+
+    async with _seeded() as (Session, ns):
+        plan = _overwrite_plan(ns.tech, ns.c)  # 신고 전에 세운 계획
+        await _not_tech(Session, ns.tech)
+        profile = await _profile(Session, ns.tech)
+        async with Session() as s:
+            assert await write_plan(s, plan) == 0
+            await s.commit()
+        assert await _profile(Session, ns.tech) == profile
+        assert await _row(Session, ns.tech) is None
+
+
+async def test_report_waits_for_a_running_write_plan_and_wins() -> None:
+    """밤 처리가 고정을 읽은 뒤 쓰는 사이에 신고가 끼어도 사람의 결정이 남는다."""
+    import asyncio
+
+    from argos.brain.tech_classify_store import write_plan
+    from argos.models.technology_profile import TechVerdict
+
+    async with _seeded() as (Session, ns):
+        async with Session() as s:
+            await write_plan(s, _overwrite_plan(ns.tech, ns.c))  # 아직 커밋 전
+            task = asyncio.create_task(_not_tech(Session, ns.tech))
+            await asyncio.sleep(0.3)
+            assert not task.done()
+            await s.commit()
+        await task
+        assert (await _profile(Session, ns.tech))[0] == TechVerdict.NOT_TECHNOLOGY
+        assert await _row(Session, ns.tech) is None
+
+
+async def test_pin_follows_new_canonical() -> None:
+    from argos.brain.tech_classify_store import load_name_rows, pinned_entity_ids, write_plan
+    from argos.models.entity_alias import AliasRule, EntityAlias
+
+    async with _seeded() as (Session, ns):
+        new = await _add_tech(Session, ns, "canon")
+        await _not_tech(Session, ns.tech)
+        async with Session() as s:  # tech -> new 의 별칭이 된다
+            s.add(EntityAlias(alias_entity_id=ns.tech, canonical_entity_id=new, rule=AliasRule.MANUAL))
+            await s.commit()
+        profile, row = await _profile(Session, new), await _row(Session, new)
+        async with Session() as s:
+            assert {ns.tech, new} <= await pinned_entity_ids(s)
+            (name_row,) = [r for r in await load_name_rows(s) if r.entity_id == new]
+            assert name_row.pinned
+            assert await write_plan(s, _overwrite_plan(new, ns.c)) == 0
+            await s.commit()
+        assert await _profile(Session, new) == profile
+        assert await _row(Session, new) == row
+
+
+async def test_targets_and_write_plan_work_without_pin_table() -> None:
+    from sqlalchemy import text
+
+    from argos.brain.tech_classify_store import (
+        load_name_rows,
+        pinned_entity_ids,
+        select_targets,
+        write_plan,
+    )
+
+    async with _seeded() as (Session, ns):
+        async with Session() as s:  # 커밋하지 않는다 — 표는 되살아난다
+            await s.execute(text("DROP TABLE not_technology_pins"))
+            assert await pinned_entity_ids(s) == set()
+            rows = await load_name_rows(s)
+            cfg = TaxonomyConfig(min_documents=1)
+            assert ns.tech in {r.entity_id for r, _d in select_targets(rows, cfg, all_names=True)}
+            assert await write_plan(s, _overwrite_plan(ns.tech, ns.c)) == 2
+            await s.rollback()
+
+
+async def test_events_and_documents_are_untouched_by_report() -> None:
+    from sqlalchemy import select
+
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.event_document import EventDocument
+    from argos.models.tech_event import TechEvent
+
+    async with _seeded() as (Session, ns):
+        event_id = await _add_event(Session, ns)
+
+        async def _state():
+            async with Session() as s:
+                return (
+                    (await s.execute(
+                        select(TechEvent.title, TechEvent.updated_at).where(TechEvent.id == event_id)
+                    )).all(),
+                    (await s.execute(
+                        select(EventDocument.id).where(EventDocument.event_id == event_id)
+                    )).all(),
+                    (await s.execute(
+                        select(DocumentEntity.id).where(DocumentEntity.entity_id == ns.tech)
+                    )).all(),
+                )
+
+        try:
+            before = await _state()
+            await _undo(Session, await _not_tech(Session, ns.tech))
+            await _not_tech(Session, ns.tech)
+            assert await _state() == before
+        finally:
+            await _delete_event(Session, event_id)

@@ -12,6 +12,7 @@ foundation only ships /healthz so deployments can probe liveness.
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -196,6 +197,15 @@ async def report_not_similar(session, entity_id: uuid.UUID, other_id: uuid.UUID)
     )
 
     return await _real_report_not_similar(session, entity_id, other_id)
+
+
+async def report_not_technology(session, entity_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-348)."""
+    from argos.services.classification_report import (
+        report_not_technology as _real_report_not_technology,
+    )
+
+    return await _real_report_not_technology(session, entity_id)
 
 
 async def undo_report(session, report_id: uuid.UUID):
@@ -1033,6 +1043,12 @@ def build_web_app(
         response.headers["HX-Reswap"] = "innerHTML"
         return response
 
+    def _trigger_only(event: str, detail: dict) -> HTMLResponse:
+        """본문 없이 이벤트만 보낸다. 헤더라 JSON은 ASCII로 이스케이프한다."""
+        return HTMLResponse(
+            "", headers={"HX-Trigger": json.dumps({event: detail}), "HX-Reswap": "none"}
+        )
+
     async def _report_failed(request: Request, session, exc: Exception) -> HTMLResponse:
         message, expected = _report_failure(exc)
         if expected:
@@ -1138,6 +1154,23 @@ def build_web_app(
             {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
         )
 
+    @app.post("/tech/{entity_id}/report/not-tech", response_class=HTMLResponse)
+    async def report_not_tech(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"이건 기술이 아니에요" (ARG-348). 페이지가 없어지므로 화면이 이전으로 돌아간다."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            report_id = await report_not_technology(session, canonical_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return _trigger_only(
+            "report:leave",
+            {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
     @app.post("/reports/{report_id}/undo", response_class=HTMLResponse)
     async def report_undo(
         request: Request,
@@ -1152,6 +1185,10 @@ def build_web_app(
             report = await undo_report(session, parsed_id)
         except Exception as exc:
             return await _report_failed(request, session, exc)
+        # "기술 아님"은 다른 화면에서 되돌린다 — 그 화면이 스스로 새로 읽는다.
+        # (ReportKind는 str enum. 웹 import 그래프를 늘리지 않으려고 값으로 비교한다.)
+        if getattr(report, "kind", None) == "NotTechnology":
+            return _trigger_only("report:undone", {"message": "되돌렸어요"})
         # 쌍 신고는 반대쪽 페이지에서도 되돌릴 수 있다 — 보고 있는 쪽을 다시 그린다.
         entity_id, other_id = report.entity_id, report.other_entity_id
         current_path = urlsplit(request.headers.get("hx-current-url", "")).path

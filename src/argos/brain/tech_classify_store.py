@@ -15,7 +15,7 @@ import logging
 import re
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import delete, func, select, text
@@ -38,6 +38,7 @@ from argos.config import AliasConfig, TaxonomyConfig, settings
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
 from argos.models.entity_alias import EntityAlias
+from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.tech_item import TechItem
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
@@ -65,6 +66,26 @@ async def tables_exist(session: AsyncSession) -> bool:
     return found is True
 
 
+async def pinned_entity_ids(session: AsyncSession) -> set[uuid.UUID]:
+    """사람이 "기술 아님"으로 고정한 이름과 그 이름의 지금 대표 (ARG-348).
+
+    마이그레이션(ARG-345) 전 DB에는 표가 없다 — 고정 없음으로 본다.
+    """
+    exists = await session.scalar(
+        text("SELECT to_regclass('public.not_technology_pins') IS NOT NULL")
+    )
+    if exists is not True:
+        return set()
+    rows = (
+        await session.execute(
+            select(NotTechnologyPin.entity_id, EntityAlias.canonical_entity_id).outerjoin(
+                EntityAlias, EntityAlias.alias_entity_id == NotTechnologyPin.entity_id
+            )
+        )
+    ).all()
+    return {eid for row in rows for eid in row if eid is not None}
+
+
 # --------------------------------------------------------------------- #
 # 대상 고르기
 # --------------------------------------------------------------------- #
@@ -78,6 +99,7 @@ class NameRow:
     doc_count: int
     profile: ExistingProfile | None = None
     assignment_source: AssignmentSource | None = None
+    pinned: bool = False  # 사람이 "기술 아님"으로 고정 (ARG-348)
 
 
 def needs_refine(row: NameRow, cfg: TaxonomyConfig) -> bool:
@@ -97,14 +119,14 @@ def select_targets(
 ) -> list[tuple[NameRow, bool]]:
     """(대상, 설명 필요 여부) 목록. 문서 많은 순. 순수 함수.
 
-    - 문서 수 < ``min_documents``와 ``Manual`` 배정은 대상이 아니다.
+    - 문서 수 < ``min_documents``, ``Manual`` 배정, 고정된 이름(``pinned``)은 대상이 아니다.
     - 하루 배치: 새 이름(설명 없음), 문서가 늘어 다시 설명할 이름, 설명은 있는데
       배정 행이 없는 기술(갈래가 지워진 경우)만.
     - ``all_names``(소급): 위 조건 없이 전부 다시 배정한다(설명은 필요할 때만).
     """
     out: list[tuple[NameRow, bool]] = []
     for row in rows:
-        if row.doc_count < cfg.min_documents:
+        if row.pinned or row.doc_count < cfg.min_documents:
             continue
         if row.assignment_source == AssignmentSource.MANUAL:
             continue
@@ -159,6 +181,7 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
             await session.execute(select(RoleAssignment.entity_id, RoleAssignment.source))
         ).all()
     }
+    pinned = await pinned_entity_ids(session)
     out: list[NameRow] = []
     for eid, docs in docs_of.items():
         if eid not in entities:
@@ -173,6 +196,7 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
                 doc_count=len(docs),
                 profile=_existing(p) if p is not None else None,
                 assignment_source=sources.get(eid),
+                pinned=eid in pinned,
             )
         )
     return out
@@ -410,7 +434,10 @@ def prefer_full_name(display: str, others: Sequence[str], texts: Sequence[str]) 
 # 쓰기
 # --------------------------------------------------------------------- #
 async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
-    """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다."""
+    """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다.
+
+    "기술 아님"으로 고정된 이름은 프로필·배정 모두 건드리지 않는다(ARG-348).
+    """
     if plan.is_empty:
         return 0
     if not await tables_exist(session):
@@ -418,6 +445,24 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
             "technology_profiles/role_assignments 테이블이 없습니다. "
             "`uv run alembic upgrade head`를 먼저 실행하세요."
         )
+    # 계획을 세운 뒤에 들어온 신고를 덮지 않는다. 신고와 같은 잠금(대상 이름, id 순)을
+    # 먼저 쥐고 고정을 읽는다 — 읽은 뒤 커밋까지 신고는 기다린다.
+    planned = {p.entity_id for p in plan.profiles}
+    planned |= {a.entity_id for a in plan.assignments}
+    planned |= {eid for eid, _d in plan.unassign}
+    await session.execute(
+        select(Entity.id)
+        .where(Entity.id.in_(list(planned)))
+        .order_by(Entity.id)
+        .with_for_update(key_share=True)
+    )
+    pinned = await pinned_entity_ids(session)
+    plan = replace(
+        plan,
+        profiles=tuple(p for p in plan.profiles if p.entity_id not in pinned),
+        assignments=tuple(a for a in plan.assignments if a.entity_id not in pinned),
+        unassign=tuple(u for u in plan.unassign if u[0] not in pinned),
+    )
     now = func.now()
     for p in plan.profiles:
         values = dict(
