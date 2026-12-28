@@ -1538,6 +1538,7 @@ code { font: 500 0.92em/1 var(--font-mono); }
 .tech-similar__event { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
 .tech-similar__branch, .tech-similar__why { font: 400 13px/1.4 var(--font); color: var(--muted); overflow-wrap: anywhere; }
 .tech-similar__quote { flex-basis: 100%; font: 400 13px/1.4 var(--font); color: var(--muted); overflow-wrap: anywhere; }
+.tech-similar__report { min-height: 44px; margin-left: auto; padding: 0 4px; border: 0; background: none; color: var(--muted); font: 400 13px/1.4 var(--font); text-decoration: underline; cursor: pointer; }
 
 /* 비슷한 기술의 최근 소식 (ARG-329) — 375px에서도 가로 스크롤이 없도록 줄바꿈한다. */
 .similar-news { margin-top: 24px; }

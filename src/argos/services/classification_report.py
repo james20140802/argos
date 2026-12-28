@@ -14,15 +14,17 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from argos.models.classification_report import ClassificationReport, ReportKind
 from argos.models.entity import Entity
 from argos.models.entity_alias import EntityAlias
+from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.role_branch import RoleBranch
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
@@ -39,14 +41,21 @@ class ReportError(Exception):
         self.message = message
 
 
-async def _lock_entity(session: AsyncSession, entity_id: uuid.UUID) -> Entity | None:
+async def _lock_entities(
+    session: AsyncSession, ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, Entity]:
     """같은 이름에 대한 신고·되돌리기를 줄 세운다(배정 행이 아직 없어도).
 
-    ``FOR NO KEY UPDATE``라 이 이름을 참조하는 다른 쓰기(FK)는 막지 않는다.
+    여러 이름은 id 오름차순으로 잠가 교착을 막는다. ``FOR NO KEY UPDATE``라 이 이름을
+    참조하는 다른 쓰기(FK)는 막지 않는다.
     """
-    return await session.scalar(
-        select(Entity).where(Entity.id == entity_id).with_for_update(key_share=True)
+    rows = await session.scalars(
+        select(Entity)
+        .where(Entity.id.in_(list(ids)))
+        .order_by(Entity.id)
+        .with_for_update(key_share=True)
     )
+    return {e.id: e for e in rows}
 
 
 async def _current_assignment(session: AsyncSession, entity_id: uuid.UUID):
@@ -93,7 +102,7 @@ async def report_wrong_branch(
     session: AsyncSession, entity_id: uuid.UUID, branch_id: uuid.UUID | None
 ) -> uuid.UUID:
     """"분류가 틀렸어요" — 고른 아래 갈래(``None`` = "해당 없음")로 ``Manual`` 고정. 커밋한다."""
-    entity = await _lock_entity(session, entity_id)
+    entity = (await _lock_entities(session, [entity_id])).get(entity_id)
     is_alias = await session.scalar(
         select(EntityAlias.alias_entity_id).where(EntityAlias.alias_entity_id == entity_id)
     )
@@ -188,10 +197,106 @@ async def _restore_wrong_branch(session: AsyncSession, report: ClassificationRep
     )
 
 
+async def _open_not_similar_report(
+    session: AsyncSession, entity_id: uuid.UUID, other_id: uuid.UUID
+) -> uuid.UUID | None:
+    """같은 순서 없는 쌍의 유효한 ``NotSimilar`` 신고. 저장된 id는 지금의 대표로 접어 본다."""
+    first, second = aliased(EntityAlias), aliased(EntityAlias)
+    stored = func.coalesce(first.canonical_entity_id, ClassificationReport.entity_id)
+    stored_other = func.coalesce(
+        second.canonical_entity_id, ClassificationReport.other_entity_id
+    )
+    return await session.scalar(
+        select(ClassificationReport.id)
+        .outerjoin(first, first.alias_entity_id == ClassificationReport.entity_id)
+        .outerjoin(second, second.alias_entity_id == ClassificationReport.other_entity_id)
+        .where(
+            ClassificationReport.kind == ReportKind.NOT_SIMILAR,
+            ClassificationReport.reverted_at.is_(None),
+            or_(
+                and_(stored == entity_id, stored_other == other_id),
+                and_(stored == other_id, stored_other == entity_id),
+            ),
+        )
+        .order_by(ClassificationReport.reported_at.desc())
+        .limit(1)
+    )
+
+
+async def report_not_similar(
+    session: AsyncSession, entity_id: uuid.UUID, other_id: uuid.UUID
+) -> uuid.UUID:
+    """"이건 비슷하지 않아요" — 두 기술의 쌍을 끊는다. 커밋한다.
+
+    갈래는 바꾸지 않는다. 그 쌍의 유효한 신고가 이미 있으면 그 id를 돌려준다.
+    """
+    ids = [entity_id, other_id]
+    entities = await _lock_entities(session, ids)
+    technologies = await session.scalar(
+        select(func.count())
+        .select_from(TechnologyProfile)
+        .where(
+            TechnologyProfile.entity_id.in_(ids),
+            TechnologyProfile.verdict == TechVerdict.TECHNOLOGY,
+            TechnologyProfile.entity_id.not_in(select(EntityAlias.alias_entity_id)),
+        )
+    )
+    # 같은 id 둘이면 1개, 별칭·비기술·없는 이름이 섞이면 2개가 안 된다.
+    if len(entities) != 2 or technologies != 2:
+        raise ReportError("이 기술은 신고할 수 없어요.")
+
+    existing = await _open_not_similar_report(session, entity_id, other_id)
+    if existing is not None:
+        await session.commit()  # 잠금을 푼다
+        return existing
+
+    low, high = sorted(ids)
+    await session.execute(
+        pg_insert(EntityPairBlock)
+        .values(
+            id=uuid.uuid4(),
+            kind=PairBlockKind.NOT_SIMILAR,
+            low_entity_id=low,
+            high_entity_id=high,
+        )
+        .on_conflict_do_nothing()
+    )
+    report_id = uuid.uuid4()
+    session.add(
+        ClassificationReport(
+            id=report_id,
+            kind=ReportKind.NOT_SIMILAR,
+            entity_id=entity_id,
+            other_entity_id=other_id,
+            target_name=entities[entity_id].name,
+            other_name=entities[other_id].name,
+            before={"blocked": False},
+            after={"blocked": True},
+            reported_at=func.clock_timestamp(),
+        )
+    )
+    await session.commit()
+    return report_id
+
+
+async def _restore_not_similar(session: AsyncSession, report: ClassificationReport) -> None:
+    if report.entity_id is None or report.other_entity_id is None:
+        raise ReportError("이 기술이 더 이상 없어 되돌릴 수 없어요.")
+    low, high = sorted((report.entity_id, report.other_entity_id))
+    await session.execute(
+        delete(EntityPairBlock).where(
+            EntityPairBlock.kind == PairBlockKind.NOT_SIMILAR,
+            EntityPairBlock.low_entity_id == low,
+            EntityPairBlock.high_entity_id == high,
+        )
+    )
+
+
 Restorer = Callable[[AsyncSession, ClassificationReport], Awaitable[None]]
 
 _RESTORERS: dict[ReportKind, Restorer] = {
     ReportKind.WRONG_BRANCH: _restore_wrong_branch,
+    ReportKind.NOT_SIMILAR: _restore_not_similar,
 }
 
 
@@ -237,8 +342,9 @@ async def undo_report(session: AsyncSession, report_id: uuid.UUID) -> Classifica
         raise ReportError("신고를 찾을 수 없어요.")
     if report.reverted_at is not None:
         raise ReportError("이미 되돌린 신고예요.")
-    if report.entity_id is not None:
-        await _lock_entity(session, report.entity_id)
+    await _lock_entities(
+        session, [i for i in (report.entity_id, report.other_entity_id) if i is not None]
+    )
     if await _has_newer_report(session, report):
         raise ReportError("그 뒤에 다시 신고해서 되돌릴 수 없어요.")
     restore = _RESTORERS.get(report.kind)

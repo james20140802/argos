@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 
 import pytest
 from starlette.testclient import TestClient
@@ -36,6 +37,9 @@ class _World:
         self.choice: str | None = str(self.old.id)
         self.report_id = uuid.uuid4()
         self.calls: list = []
+        self.neighbor_id = uuid.uuid4()
+        self.blocked: list = []
+        self.report_entity_id = self.entity_id
         self.undone: list = []
         self.fail: Exception | None = None
         self.page_fail = False
@@ -60,15 +64,27 @@ def _client(monkeypatch, world: _World) -> TestClient:
     async def _resolve(session, entity_id):
         if entity_id == world.entity_id or entity_id.int == 1:  # int 1 = 별칭 주소
             return world.entity_id
+        if entity_id == world.neighbor_id:
+            return world.neighbor_id
         return None
 
     async def _fetch(session, canonical_id):
         if world.page_fail:
             raise RuntimeError("page boom")
-        return world.view()
+        return replace(world.view(), entity_id=canonical_id)
 
     async def _similar(session, canonical_id):
-        return (SimilarTech(entity_id=uuid.uuid4(), name="이웃", branch=world.new, latest_event=None),)
+        if world.blocked:
+            return ()
+        return (
+            SimilarTech(entity_id=world.neighbor_id, name="이웃", branch=world.new, latest_event=None),
+        )
+
+    async def _block(session, entity_id, other_id):
+        if world.fail:
+            raise world.fail
+        world.blocked.append((entity_id, other_id))
+        return world.report_id
 
     async def _mixed(session, tech, similar):
         return ()
@@ -93,7 +109,10 @@ def _client(monkeypatch, world: _World) -> TestClient:
             raise world.fail
         world.undone.append(report_id)
         world.path = (world.parent, world.old)
-        return type("R", (), {"entity_id": world.entity_id})()
+        other = world.neighbor_id if world.report_entity_id == world.entity_id else world.entity_id
+        return type(
+            "R", (), {"entity_id": world.report_entity_id, "other_entity_id": other}
+        )()
 
     for name, fake in (
         ("resolve_canonical_id", _resolve),
@@ -103,6 +122,7 @@ def _client(monkeypatch, world: _World) -> TestClient:
         ("fetch_branch_choices", _choices),
         ("fetch_current_choice", _current),
         ("report_wrong_branch", _report),
+        ("report_not_similar", _block),
         ("undo_report", _undo),
     ):
         monkeypatch.setattr(f"argos.web.app.{name}", fake)
@@ -306,3 +326,63 @@ def test_expected_refusal_is_logged_without_traceback(monkeypatch, caplog):
         _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo")
     records = [r for r in caplog.records if r.name == "argos.web"]
     assert [r.levelname for r in records] == ["INFO"] and not records[0].exc_info
+
+
+# --- ARG-347: "이건 비슷하지 않아요" -------------------------------------------
+
+
+def _similar_url(world) -> str:
+    return f"/tech/{world.entity_id}/report/similar/{world.neighbor_id}"
+
+
+def test_similar_item_has_report_button(monkeypatch):
+    w = _World()
+    body = _client(monkeypatch, w).get(f"/tech/{w.entity_id}").text
+    button = _button(body, "/report/similar/")
+    for needle in (
+        f'hx-post="{_similar_url(w)}"', 'aria-label="이웃 — 이건 비슷하지 않아요"',
+        "data-report-action", 'hx-target="#tech-page"', 'hx-swap="outerHTML"',
+        'hx-sync="previous .more-menu:drop"', 'hx-disabled-elt="this"', "이건 비슷하지 않아요",
+    ):
+        assert needle in button, needle
+
+
+def test_post_not_similar_redraws_page_with_confirmation_and_undo(monkeypatch):
+    w = _World()
+    resp = _client(monkeypatch, w).post(_similar_url(w))
+    assert resp.status_code == 200
+    body = resp.text
+    for needle in ("반영했어요", "되돌리기", f"/reports/{w.report_id}/undo", 'id="tech-page"'):
+        assert needle in body
+    assert "<html" not in body and "/report/similar/" not in body
+    assert w.blocked == [(w.entity_id, w.neighbor_id)]
+
+
+def test_not_similar_failure_keeps_page_and_shows_one_line(monkeypatch):
+    from argos.services.classification_report import ReportError
+
+    for exc, message in ((RuntimeError("secret boom"), GENERIC), (ReportError("이유 한 줄"), "이유 한 줄")):
+        w = _World()
+        w.fail = exc
+        resp = _client(monkeypatch, w).post(_similar_url(w))
+        _assert_one_line(resp, message)
+        assert "secret boom" not in resp.text
+    w = _World()
+    client = _client(monkeypatch, w)
+    for url in (
+        f"/tech/{w.entity_id}/report/similar/not-a-uuid",
+        f"/tech/not-a-uuid/report/similar/{w.neighbor_id}",
+        f"/tech/{w.entity_id}/report/similar/{uuid.uuid4()}",
+    ):
+        _assert_one_line(client.post(url), "이 기술을 찾을 수 없어요.")
+    assert w.blocked == []
+
+
+@pytest.mark.parametrize("on_other", [True, False])
+def test_undo_redraws_the_page_the_reader_is_on(monkeypatch, on_other):
+    """B→A가 A→B 신고를 돌려받은 경우, 되돌리기는 지금 보고 있는 B 페이지를 다시 그린다."""
+    w = _World()
+    shown = w.neighbor_id if on_other else w.entity_id
+    headers = {"HX-Current-URL": f"http://testserver/tech/{shown}?similar=0"}
+    body = _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo", headers=headers).text
+    assert f'data-entity-id="{shown}"' in body and "되돌렸어요" in body

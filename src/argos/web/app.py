@@ -189,6 +189,15 @@ async def report_wrong_branch(
     return await _real_report_wrong_branch(session, entity_id, branch_id)
 
 
+async def report_not_similar(session, entity_id: uuid.UUID, other_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-347)."""
+    from argos.services.classification_report import (
+        report_not_similar as _real_report_not_similar,
+    )
+
+    return await _real_report_not_similar(session, entity_id, other_id)
+
+
 async def undo_report(session, report_id: uuid.UUID):
     """Lazy shim — delegates to argos.services.classification_report.undo_report."""
     from argos.services.classification_report import undo_report as _real_undo_report
@@ -1108,6 +1117,27 @@ def build_web_app(
             {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
         )
 
+    @app.post("/tech/{entity_id}/report/similar/{other_id}", response_class=HTMLResponse)
+    async def report_similar(
+        request: Request,
+        entity_id: str,
+        other_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"이건 비슷하지 않아요" (ARG-347)."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            other = await _report_target(session, other_id)
+            report_id = await report_not_similar(session, canonical_id, other)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return await _redrawn_tech_page(
+            request,
+            session,
+            canonical_id,
+            {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
     @app.post("/reports/{report_id}/undo", response_class=HTMLResponse)
     async def report_undo(
         request: Request,
@@ -1122,9 +1152,13 @@ def build_web_app(
             report = await undo_report(session, parsed_id)
         except Exception as exc:
             return await _report_failed(request, session, exc)
-        return await _redrawn_tech_page(
-            request, session, report.entity_id, {"message": "되돌렸어요"}
-        )
+        # 쌍 신고는 반대쪽 페이지에서도 되돌릴 수 있다 — 보고 있는 쪽을 다시 그린다.
+        entity_id = report.entity_id
+        current_path = urlsplit(request.headers.get("hx-current-url", "")).path
+        other_id = report.other_entity_id
+        if other_id is not None and current_path == f"/tech/{other_id}":
+            entity_id = other_id
+        return await _redrawn_tech_page(request, session, entity_id, {"message": "되돌렸어요"})
 
     @app.get("/branch/{branch_id}", response_class=HTMLResponse)
     async def branch_detail(

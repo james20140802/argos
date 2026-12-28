@@ -44,6 +44,7 @@
         <span class="tech-similar__why">기사에서 함께 나열됨 {{ s.colisted_count }}회</span>
         {% if s.colisted_example %}<q class="tech-similar__quote">{{ s.colisted_example }}</q>{% endif %}
         {% endif %}
+        <button type="button" class="tech-similar__report" aria-label="{{ s.name }} — 이건 비슷하지 않아요" data-report-action hx-post="/tech/{{ tech.entity_id }}/report/similar/{{ s.entity_id }}" hx-target="#tech-page" hx-swap="outerHTML" hx-sync="previous .more-menu:drop" hx-disabled-elt="this">이건 비슷하지 않아요</button>
       </li>
       {% endfor %}
     </ul>
