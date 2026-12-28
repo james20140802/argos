@@ -68,8 +68,14 @@ def version_signature(key: str) -> tuple[str, ...]:
     return tuple(_NUMBER.findall(key))
 
 
-def spacing_edges(keys: Iterable[str]) -> list[AliasEdge]:
-    """공백만 다른 이름끼리의 간선. 서명이 같은 이름끼리만 잇는다."""
+def spacing_edges(
+    keys: Iterable[str], blocked_keys: frozenset[str] = frozenset()
+) -> list[AliasEdge]:
+    """공백만 다른 이름끼리의 간선. 서명이 같은 이름끼리만 잇는다.
+
+    보통은 첫 키를 중심으로 잇는다. 끊은 쌍에 든 키(``blocked_keys``)가 섞인 묶음만
+    모든 쌍을 잇는다 — 중심이 떼어낸 이름이어도 나머지끼리 남을 수 있게.
+    """
     buckets: dict[str, list[str]] = {}
     for key in sorted(set(keys)):
         buckets.setdefault(spacing_key(key), []).append(key)
@@ -81,11 +87,14 @@ def spacing_edges(keys: Iterable[str]) -> list[AliasEdge]:
         for member in members:
             by_signature.setdefault(version_signature(member), []).append(member)
         for same in by_signature.values():
-            anchor = same[0]
-            for other in same[1:]:
-                edges.append(
-                    AliasEdge(other, anchor, AliasRule.SPACING, {"spacing_key": spacing_key(anchor)})
-                )
+            anchors = same if blocked_keys.intersection(same) else same[:1]
+            for i, anchor in enumerate(anchors):
+                for other in same[i + 1 :]:
+                    edges.append(
+                        AliasEdge(
+                            other, anchor, AliasRule.SPACING, {"spacing_key": spacing_key(anchor)}
+                        )
+                    )
     return edges
 
 
@@ -507,7 +516,7 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         if row.alias_id in entity_by_id and row.canonical_id in entity_by_id
     }
     groups = build_alias_groups(
-        [*spacing_edges(keys), *decision.edges],
+        [*spacing_edges(keys, frozenset().union(*blocked)), *decision.edges],
         inputs.doc_counts,
         blocked,
         current,

@@ -1192,3 +1192,54 @@ async def test_alias_names_works_without_block_table() -> None:
             assert await load_name_rows(s)
             assert await names_for(s, ns.name) is not None
             await s.rollback()
+
+
+async def test_apply_aliases_skips_a_name_that_got_an_alias_row_after_planning() -> None:
+    from argos.brain import alias_store
+    from argos.brain.entity_aliases import AliasLink
+    from argos.models.entity_alias import AliasRule
+
+    async with _seeded() as (Session, ns):
+        other = await _add_tech(Session, ns, "other")
+        link = AliasLink(ns.alias, other, "a", "o", AliasRule.SPACING)  # ns.alias는 이미 붙어 있다
+        plan = alias_store.AliasPlan(added=(link,), removed=(), unchanged=0, held=(), groups=1)
+        rows = await _alias_rows(Session, ns)
+        async with Session() as s:
+            assert await alias_store.apply_aliases(s, plan) == 0
+            await s.commit()
+        assert await _alias_rows(Session, ns) == rows
+
+
+async def test_night_description_name_skips_detached_spelling() -> None:
+    from sqlalchemy import update
+
+    from argos.brain.tech_classify_store import build_inputs, load_name_rows
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.entity import Entity
+    from argos.models.tech_item import TechItem
+
+    async with _seeded() as (Session, ns):
+        key, other = f"zzarg{ns.sfx}node js", f"zzarg{ns.sfx}nodejs"
+        async with Session() as s:
+            await s.execute(
+                update(Entity).where(Entity.id == ns.tech).values(name=key, normalized_key=key)
+            )
+            await s.execute(
+                update(Entity).where(Entity.id == ns.alias).values(name=other, normalized_key=other)
+            )
+            item = await s.scalar(
+                _select(DocumentEntity.tech_item_id).where(DocumentEntity.entity_id == ns.tech)
+            )
+            await s.execute(
+                update(TechItem)
+                .where(TechItem.id == item)
+                .values(raw_content=f"{other.upper()} {other.upper()} and {key}")
+            )
+            await s.commit()
+        await _merged(Session, ns.tech, ns.alias)
+        cfg = TaxonomyConfig(min_documents=1)
+        async with Session() as s:
+            rows = await load_name_rows(s)
+            selected = [(r, True) for r in rows if r.entity_id == ns.tech]
+            (target,) = await build_inputs(s, selected, cfg, all_rows=rows)
+        assert target.display.casefold() == key

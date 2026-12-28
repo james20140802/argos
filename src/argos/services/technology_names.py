@@ -109,6 +109,14 @@ def pick_display_names(
     return display, tuple(others[:_MAX_OTHER_NAMES])
 
 
+def detached_from(
+    pairs: Iterable[frozenset[uuid.UUID]], member_ids: Iterable[uuid.UUID]
+) -> set[uuid.UUID]:
+    """이 묶음에서 사람이 떼어낸 이름들 — 끊은 쌍의 묶음 밖 상대 (ARG-349)."""
+    mine = set(member_ids)
+    return {other for pair in pairs if pair & mine for other in pair - mine}
+
+
 async def names_for(session: AsyncSession, name: str) -> TechnologyNames | None:
     """이름(어떤 표기든) -> 그 이름이 속한 묶음의 표시 이름과 다른 이름. 읽기만 한다.
 
@@ -149,14 +157,7 @@ async def names_for(session: AsyncSession, name: str) -> TechnologyNames | None:
     ).all()
     texts = [f"{title or ''}\n{raw or ''}" for title, raw in text_rows]
 
-    # 이 묶음에서 사람이 떼어낸 이름들 (ARG-349).
-    mine = set(member_ids)
-    detached_ids = [
-        other
-        for pair in await blocked_alias_pairs(session)
-        if pair & mine
-        for other in pair - mine
-    ]
+    detached_ids = detached_from(await blocked_alias_pairs(session), member_ids)
     excluded: frozenset[str] = frozenset()
     if detached_ids:
         excluded = frozenset(

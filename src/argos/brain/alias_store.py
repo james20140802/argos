@@ -114,6 +114,16 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
             "entity_aliases 테이블이 없습니다. `uv run alembic upgrade head`를 먼저 실행하세요."
         )
 
+    # 신고와 같은 잠금(이름 행, id 순)을 지우기 전에 쥔다 — 교착을 막고, 아래에서
+    # 읽은 상태가 커밋까지 그대로다.
+    ids = {i for link in (*plan.added, *plan.removed) for i in (link.alias_id, link.canonical_id)}
+    await session.execute(
+        select(Entity.id)
+        .where(Entity.id.in_(list(ids)))
+        .order_by(Entity.id)
+        .with_for_update(key_share=True)
+    )
+
     removed_ids: list[uuid.UUID] = [link.alias_id for link in plan.removed]
     if removed_ids:
         await session.execute(
@@ -141,19 +151,21 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
 async def _without_blocked(
     session: AsyncSession, links: tuple[AliasLink, ...]
 ) -> list[AliasLink]:
-    """계획을 세운 뒤에 뗀 이름이 다시 붙지 않게, 쓰기 직전의 끊은 쌍으로 한 번 더 거른다.
+    """계획을 세운 뒤의 변화를 쓰기 직전에 한 번 더 거른다. 잠금은 호출자가 쥐고 있다.
 
-    신고와 같은 잠금(이름 행, id 순)을 먼저 쥔다 — 읽은 뒤 커밋까지 신고는 기다린다.
+    그 사이 별칭 행이 생긴 이름(떼기를 되돌림)은 넣지 않고(``alias_entity_id`` UNIQUE),
+    뗀 이름이 끊은 상대의 묶음에 다시 붙지 않게 한다.
     """
     if not links:
         return []
-    ids = {i for link in links for i in (link.alias_id, link.canonical_id)}
-    await session.execute(
-        select(Entity.id)
-        .where(Entity.id.in_(list(ids)))
-        .order_by(Entity.id)
-        .with_for_update(key_share=True)
+    taken = set(
+        await session.scalars(
+            select(EntityAlias.alias_entity_id).where(
+                EntityAlias.alias_entity_id.in_([link.alias_id for link in links])
+            )
+        )
     )
+    links = tuple(link for link in links if link.alias_id not in taken)
     blocked = await blocked_alias_pairs(session)
     if not blocked:
         return list(links)

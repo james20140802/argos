@@ -43,7 +43,7 @@ from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.tech_item import TechItem
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
-from argos.services.technology_names import pick_display_names
+from argos.services.technology_names import detached_from, pick_display_names
 
 logger = logging.getLogger(__name__)
 
@@ -354,12 +354,18 @@ async def build_inputs(
             if len(surfaces) >= 1:
                 evidence.add_text(body, name_patterns(surfaces))
 
+    blocked = await blocked_alias_pairs(session)
     out: list[TargetInput] = []
     for row, describe in selected:
         texts = [body for _did, body in docs_by_target.get(row.entity_id, [])]
         member_ids = [row.entity_id, *members_of.get(row.entity_id, [])]
         members = [(key_of[m], name_of[m]) for m in member_ids if m in key_of]
-        display, others = pick_display_names(members, row.key, texts) if members else (row.name, ())
+        excluded = frozenset(
+            key_of[i] for i in detached_from(blocked, member_ids) if i in key_of
+        )
+        display, others = (
+            pick_display_names(members, row.key, texts, excluded) if members else (row.name, ())
+        )
         display = prefer_full_name(display, others, texts)
         sentences = extract_sentences(
             texts, display, limit=MAX_SENTENCES, max_chars=MAX_SENTENCE_CHARS

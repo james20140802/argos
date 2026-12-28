@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+
 from argos.brain import entity_aliases as ea
 
 
@@ -537,3 +539,35 @@ def test_alias_plan_unchanged_without_blocks():
     keys = ["a bc", "ab c", "abc"]
     plan, _ = _blocked_plan(keys, [], docs={"abc": 9})
     assert _resulting(plan, []) == {("a bc", "abc"), ("ab c", "abc")}
+
+
+@pytest.mark.parametrize(
+    "detached,third,canonical",
+    [
+        ("a bc", "ab c", "abc"),
+        ("open ai sdk", "openai sdk", "openaisdk"),
+    ],
+)
+def test_alias_plan_keeps_third_name_when_detached_name_is_the_spacing_anchor(
+    detached, third, canonical
+):
+    # 떼어낸 이름이 사전순 첫 키 — 별 모양 간선의 중심이다.
+    keys = [detached, third, canonical]
+    assert min(keys) == detached
+    existing = [(third, canonical)]
+    docs = {canonical: 9, third: 1, detached: 5}
+    plan, _ = _blocked_plan(keys, [(detached, canonical)], existing=existing, docs=docs)
+    assert _resulting(plan, existing) == {(third, canonical)}
+    # 반영한 결과에 다시 돌려도 바뀌지 않는다.
+    again, _ = _blocked_plan(keys, [(detached, canonical)], existing=existing, docs=docs)
+    assert not again.changed
+
+
+def test_spacing_edges_add_all_pairs_only_for_blocked_buckets():
+    keys = ["a bc", "ab c", "abc", "x yz", "xy z", "xyz"]
+    plain = ea.spacing_edges(keys)
+    edges = ea.spacing_edges(keys, frozenset({"abc"}))
+    assert [(e.a, e.b) for e in edges if e.b.startswith("x")] == [
+        (e.a, e.b) for e in plain if e.b.startswith("x")
+    ]
+    assert {(e.a, e.b) for e in edges} - {(e.a, e.b) for e in plain} == {("abc", "ab c")}
