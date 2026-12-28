@@ -304,17 +304,9 @@ def format_report(report: RelationJudgeReport) -> list[str]:
             "이어진 사건 판정: event_relations 표가 없어 건너뜀 — "
             "alembic upgrade head를 먼저 실행하세요"
         ]
-    skipped = (
-        [f"  응답 시간 초과 {report.timed_out}쌍은 다음 실행에서 다시 물음"]
-        if report.timed_out > 0
-        else []
-    )
-    if report.failure is not None:
+    if report.failure is not None:  # 실패는 한 줄만 남긴다
         kept = report.follows + report.not_follows
-        return [
-            f"이어진 사건 판정: 실패 — {report.failure} (저장 {kept}건은 유지)",
-            *skipped,
-        ]
+        return [f"이어진 사건 판정: 실패 — {report.failure} (저장 {kept}건은 유지)"]
     lines = [
         f"이어진 사건 판정: 후보 {report.candidates}쌍, 물음 {report.asked}쌍, "
         f"재사용 {report.reused}쌍",
@@ -325,4 +317,6 @@ def format_report(report: RelationJudgeReport) -> list[str]:
     ]
     if report.stale > 0:
         lines.append(f"  그 사이 바뀐 사건 {report.stale}쌍은 저장하지 않음")
-    return lines + skipped
+    if report.timed_out > 0:
+        lines.append(f"  응답 시간 초과 {report.timed_out}쌍은 다음 실행에서 다시 물음")
+    return lines

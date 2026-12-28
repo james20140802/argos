@@ -2493,6 +2493,22 @@ async def _judge_relations_for_cli():
     )
 
 
+# 테스트가 갈아 끼울 수 있도록 모듈 속성으로 둔다 — 정리는 DB를 쓴다.
+async def _clean_relations_for_cli(result) -> int:
+    """합쳐지거나 갈라진 사건의 관계 줄을 지운다. 표가 없으면 0."""
+    from argos.brain import event_relation_verdict_store as store
+
+    changed = {split.event_id for split in result.splits}
+    for merge in result.merges:
+        changed.update((merge.survivor_id, *merge.absorbed_ids))
+    async with AsyncSessionLocal() as session:
+        if not await store.relation_table_exists(session):
+            return 0
+        deleted = await store.delete_changed_relations(session, changed)
+        await session.commit()
+    return deleted
+
+
 async def _dispose_engine_quietly() -> None:
     """asyncio.run()이 끝나기 전에 풀을 비운다 — 다음 루프가 옛 연결을 물지 않게.
 
@@ -2558,7 +2574,7 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
     judge = not dry_run and settings.user.event_detection.relation_judge_enabled
 
     async def _run_once():
-        """반영 결과를 돌려준다. dry-run 이면 리포트만 찍고 None."""
+        """(반영 결과, 지운 관계 줄 수, 정리 실패 사유). dry-run 이면 찍고 None."""
         try:
             return await _correct()
         finally:
@@ -2580,11 +2596,20 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
             return None
         # 반영 실행에서도 LLM 확인이 돌았다면 요약을 남긴다(launchd 로그).
         _print_pair_check_report(getattr(candidates, "pair_check", None))
-        return await _apply_corrections_for_cli(candidates)
+        result = await _apply_corrections_for_cli(candidates)
+        # 반영은 커밋됐다 — 정리 실패가 "교정 실패"로 보고되지 않게 여기서 잡는다.
+        try:
+            return result, await _clean_relations_for_cli(result), None
+        except Exception as exc:  # noqa: BLE001
+            from argos.brain.event_relation_judge import failure_reason
+
+            reason = failure_reason(exc)
+            logger.warning("relation cleanup failed: %s", reason)
+            return result, 0, reason
 
     logger = logging.getLogger(__name__)
     try:
-        result = asyncio.run(_run_once())
+        outcome = asyncio.run(_run_once())
     except GraphLibsUnavailable as exc:
         # launchd 실행이 라이브러리 누락 하나로 매일 실패 처리되지 않게 0으로
         # 끝낸다 — 대신 경고를 남긴다.
@@ -2600,8 +2625,13 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
         )
         return EXIT_GENERIC
     # 반영이 이미 커밋된 뒤의 출력 실패가 "교정 실패"로 보고되지 않게 try 밖에서 찍는다.
-    if result is not None:
+    if outcome is not None:
+        result, cleaned, cleanup_failure = outcome
         _print_correction_result(result, start=start, end=end)
+        if cleanup_failure is not None:
+            print(f"이어진 사건 정리: 실패 — {cleanup_failure}")
+        elif cleaned > 0:
+            print(f"이어진 사건 정리: {cleaned}줄 지움")
         if judge:
             _run_relation_judge()
     return EXIT_OK

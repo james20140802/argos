@@ -15,8 +15,15 @@ from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+import argos.cli as cli_module
 from argos.brain import event_relation_verdict_store as store
+from argos.brain.event_correction import CorrectionResult, apply_corrections
 from argos.brain.event_relation_judge import judge_relations
+from argos.brain.recluster_candidates import (
+    MergeCandidate,
+    ReclusterCandidates,
+    SplitCandidate,
+)
 from argos.config import settings
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
@@ -331,14 +338,140 @@ async def test_summary_rewrite_alone_does_not_reask(session_factory):
     assert client.queries == 0
 
 
+# --- ARG-344: 합침·가름 뒤 정리 ------------------------------------------------
+
+
+@pytest.fixture
+def cli_factory(session_factory, monkeypatch):
+    monkeypatch.setattr(cli_module, "AsyncSessionLocal", session_factory)
+    return session_factory
+
+
+async def _save_pairs(factory, ids, *pairs) -> None:
+    for first, second in pairs:
+        assert await _save(factory, ids[first], ids[second])
+
+
+async def _pairs(factory, ids) -> set[tuple[int, int]]:
+    index = {event_id: i for i, event_id in enumerate(ids)}
+    return {
+        (index[row.from_event_id], index[row.to_event_id])
+        for row in await _rows(factory, ids)
+    }
+
+
+async def _delete_changed(factory, changed) -> int:
+    async with factory() as session:
+        deleted = await store.delete_changed_relations(session, changed)
+        await session.commit()
+    return deleted
+
+
+async def test_merge_deletes_rows_of_absorbed_and_survivor(cli_factory):
+    ids = await _seed(cli_factory, 4)
+    await _save_pairs(cli_factory, ids, (0, 2), (1, 2), (2, 3))
+    result = await apply_corrections(
+        cli_factory,
+        ReclusterCandidates(
+            merges=(MergeCandidate(event_ids=(ids[0], ids[1]), evidence_document_ids=()),),
+            splits=(),
+        ),
+    )
+    assert [(m.survivor_id, m.absorbed_ids) for m in result.merges] == [(ids[0], (ids[1],))]
+
+    assert await cli_module._clean_relations_for_cli(result) == 2
+
+    assert await _pairs(cli_factory, ids) == {(2, 3)}
+
+
+async def test_split_deletes_rows_of_original_event(cli_factory):
+    ids = await _seed(cli_factory, 3)
+    await _save_pairs(cli_factory, ids, (0, 1), (1, 2), (0, 2))
+    await _add_document(cli_factory, ids[1])
+    documents = [item for event, item in await _documents(cli_factory, ids) if event == ids[1]]
+    result = await apply_corrections(
+        cli_factory,
+        ReclusterCandidates(
+            merges=(),
+            splits=(
+                SplitCandidate(event_id=ids[1], groups=tuple((d,) for d in documents)),
+            ),
+        ),
+    )
+    assert [s.event_id for s in result.splits] == [ids[1]]
+
+    assert await cli_module._clean_relations_for_cli(result) == 2
+
+    assert await _pairs(cli_factory, ids) == {(0, 2)}
+
+
+async def test_leftover_tombstone_rows_deleted_without_changes(session_factory):
+    ids = await _seed(session_factory, 4)
+    await _save_pairs(session_factory, ids, (0, 1), (1, 2), (2, 3))
+    async with session_factory() as session:
+        (await session.get(TechEvent, ids[1])).merged_into_id = ids[0]
+        await session.commit()
+
+    assert await _delete_changed(session_factory, ()) == 2
+
+    assert await _pairs(session_factory, ids) == {(2, 3)}
+
+
+async def test_quiet_night_deletes_nothing(cli_factory):
+    ids = await _seed(cli_factory, 3)
+    await _save_pairs(cli_factory, ids, (0, 1), (1, 2))
+
+    assert await cli_module._clean_relations_for_cli(CorrectionResult()) == 0
+
+    assert await _pairs(cli_factory, ids) == {(0, 1), (1, 2)}
+
+
+async def test_cleanup_leaves_events_and_documents_unchanged(session_factory):
+    ids = await _seed(session_factory, 3)
+    await _save_pairs(session_factory, ids, (0, 1), (1, 2))
+    documents = await _documents(session_factory, ids)
+    events = await _events(session_factory, ids)
+
+    assert await _delete_changed(session_factory, [ids[1]]) == 2
+
+    assert await _documents(session_factory, ids) == documents
+    assert await _events(session_factory, ids) == events
+
+
+async def test_clean_relations_for_cli_without_table_returns_zero(cli_factory, monkeypatch):
+    ids = await _seed(cli_factory)
+    await _save_pairs(cli_factory, ids, (0, 1))
+
+    async def _missing(session):
+        return False
+
+    async def _never(session, changed):
+        raise AssertionError("no table")
+
+    monkeypatch.setattr(store, "relation_table_exists", _missing)
+    monkeypatch.setattr(store, "delete_changed_relations", _never)
+
+    assert await cli_module._clean_relations_for_cli(CorrectionResult()) == 0
+    assert await _pairs(cli_factory, ids) == {(0, 1)}
+
+
+async def test_deleted_pair_is_asked_again(session_factory):
+    ids = await _seed(session_factory)
+    await _judge(session_factory, _Client())
+    assert await _delete_changed(session_factory, [ids[1]]) == 1
+    client = _Client()
+
+    await _judge(session_factory, client)
+
+    assert client.queries == 1
+    assert len(await _rows(session_factory, ids)) == 1
+
+
 def test_correct_events_judges_in_a_second_event_loop(monkeypatch, capsys):
     """훅을 바꾸지 않은 실제 경로: 첫 루프가 DB를 쓴 뒤 두 번째 루프에서 판정한다."""
     from sqlalchemy import text
 
-    import argos.cli as cli_module
     from argos.brain import llm_client
-    from argos.brain.event_correction import CorrectionResult
-    from argos.brain.recluster_candidates import ReclusterCandidates
 
     engine = create_async_engine(_DB_URL, poolclass=NullPool)
     factory = async_sessionmaker(bind=engine, expire_on_commit=False)

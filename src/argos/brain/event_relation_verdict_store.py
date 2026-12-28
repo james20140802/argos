@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import timezone
 from typing import Iterable, Sequence
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -135,7 +135,7 @@ async def save_verdict(
     순환을 막는 순서 규칙은 DB 제약이 아니라 여기가 지킨다.
 
     합침으로 사건 시각이 옮겨져(살아남은 사건 포함) 더는 후보가 아니게 된 쌍의 줄은
-    여기서 손대지 않는다 — 지우는 일은 ARG-344 몫이다.
+    여기서 손대지 않는다 — 교정 뒤 ``delete_changed_relations``가 지운다.
     """
     rows = await session.execute(
         select(TechEvent.id, TechEvent.occurred_at).where(
@@ -170,3 +170,28 @@ async def save_verdict(
         )
     )
     return True
+
+
+async def delete_changed_relations(
+    session: AsyncSession, changed_event_ids: Iterable[uuid.UUID]
+) -> int:
+    """합쳐지거나 갈라진 사건이 낀 줄을 지우고 지운 줄 수를 돌려준다.
+
+    ``changed_event_ids``에 더해 지금 툼스톤인 사건이 낀 줄도 지운다 — 지난 실행에서
+    정리가 돌지 못했어도 여기서 지워진다.
+    """
+    changed = list(changed_event_ids)
+    tombstones = select(TechEvent.id).where(TechEvent.merged_into_id.is_not(None))
+    result = await session.execute(
+        delete(EventRelation)
+        .where(
+            or_(
+                EventRelation.from_event_id.in_(changed),
+                EventRelation.to_event_id.in_(changed),
+                EventRelation.from_event_id.in_(tombstones),
+                EventRelation.to_event_id.in_(tombstones),
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount

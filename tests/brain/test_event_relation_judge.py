@@ -609,6 +609,10 @@ def test_format_report_lines():
     assert judge.format_report(failed) == [
         "이어진 사건 판정: 실패 — Ollama 연결 실패 (저장 3건은 유지)"
     ]
+    both = judge.RelationJudgeReport(model="m", timed_out=1, failure="모델 응답 시간 초과")
+    assert judge.format_report(both) == [
+        "이어진 사건 판정: 실패 — 모델 응답 시간 초과 (저장 0건은 유지)"
+    ]
     assert judge.format_report(judge.RelationJudgeReport(model="m", table_missing=True)) == [
         "이어진 사건 판정: event_relations 표가 없어 건너뜀 — alembic upgrade head를 먼저 실행하세요"
     ]

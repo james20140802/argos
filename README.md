@@ -331,7 +331,7 @@ uv run argos relation-candidates --examples 10
 relation_judge_enabled = true
 ```
 
-**ARG-343(이미 판정한 쌍은 다시 묻지 않기)과 ARG-344(합침·가름 정리)가 모두 들어가기 전에는 켜지 마세요.** 지금 켜면 매일 같은 쌍을 다시 묻고, 합치거나 갈라진 사건의 옛 판정이 남습니다.
+켜기 전에 `argos relation-candidates`로 유사도 구간을 먼저 정하세요. 합쳐지거나 갈라진 사건의 관계 줄은 판정이 꺼져 있어도 `correct-events`가 교정 뒤에 지우고, 그 쌍은 다음 판정에서 다시 묻습니다.
 
 ## Testing
 
