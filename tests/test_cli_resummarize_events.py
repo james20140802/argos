@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from argos import cli
-from argos.brain import event_backfill, llm_client
+from argos.brain import event_backfill, llm_client, resummarize_memory
 from argos.brain.event_backfill import RenameFailure, RenameResult, StaleEvent
 from argos.brain.event_naming import EvidenceDoc
 
@@ -22,6 +22,12 @@ def _events() -> list[StaleEvent]:
         ),
         StaleEvent(event_id=uuid.uuid4(), docs=[EvidenceDoc(title="c")], title=None),
     ]
+
+
+@pytest.fixture(autouse=True)
+def _state_home(monkeypatch, tmp_path):
+    """실패 기억 파일이 실제 ``~/.local/state``에 닿지 않게 한다 (ARG-354)."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 
 
 @pytest.fixture
@@ -144,3 +150,62 @@ def test_reason_line_cannot_fool_the_unattended_script(wired, capsys):
 def test_no_reason_lines_when_nothing_skipped(wired, capsys):
     assert cli.main(["resummarize-events", "--yes"]) == 0
     assert "건너뜀 " not in capsys.readouterr().out.split("✅")[0]
+
+
+def _fail_first(fetch, rename) -> list[uuid.UUID]:
+    events = fetch.return_value
+    rename.return_value = RenameResult(
+        renamed=1,
+        skipped=1,
+        failures=(RenameFailure(events[0].event_id, None, "출력 형식 오류"),),
+    )
+    return [events[0].event_id]
+
+
+def test_failed_ids_are_remembered_and_passed_next_run(wired):
+    _, fetch, rename, _ = wired
+    failed = _fail_first(fetch, rename)
+    assert cli.main(["resummarize-events", "--yes"]) == 1
+    assert list(fetch.await_args.kwargs["retry_last"]) == []
+    cli.main(["resummarize-events", "--yes"])
+    assert list(fetch.await_args.kwargs["retry_last"]) == failed
+
+
+@pytest.mark.parametrize("argv", [["--dry-run"], []])
+def test_dry_run_and_declined_leave_memory_untouched(wired, monkeypatch, argv):
+    _, fetch, _, _ = wired
+    remembered = fetch.return_value[0].event_id
+    resummarize_memory.record_run(failed=[remembered], succeeded=[])
+    before = resummarize_memory.default_path().read_bytes()
+    monkeypatch.setattr("builtins.input", lambda *_: "n")
+    cli.main(["resummarize-events", *argv])
+    assert list(fetch.await_args.kwargs["retry_last"]) == [remembered]
+    assert resummarize_memory.default_path().read_bytes() == before
+
+
+def test_success_clears_memory(wired):
+    _, fetch, _, _ = wired
+    remembered = fetch.return_value[0].event_id
+    resummarize_memory.record_run(failed=[remembered], succeeded=[])
+    assert cli.main(["resummarize-events", "--yes"]) == 0
+    assert resummarize_memory.load_failed() == []
+
+
+def test_raising_run_records_nothing(wired):
+    _, _, rename, _ = wired
+    rename.side_effect = RuntimeError("boom")
+    with pytest.raises(RuntimeError):
+        cli.main(["resummarize-events", "--yes"])
+    assert not resummarize_memory.default_path().exists()
+
+
+def test_broken_memory_file_does_not_change_output_or_exit_code(wired, capsys):
+    _, fetch, rename, _ = wired
+    _fail_first(fetch, rename)
+    code = cli.main(["resummarize-events", "--yes"])
+    healthy = capsys.readouterr().out
+    path = resummarize_memory.default_path()
+    path.unlink()
+    path.mkdir()  # 읽지도 쓰지도 못한다
+    assert cli.main(["resummarize-events", "--yes"]) == code
+    assert capsys.readouterr().out == healthy

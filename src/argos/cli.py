@@ -1529,7 +1529,9 @@ async def _resummarize_events(
     사건. 쓰기는 ``rename_stale_events``(= ``apply_event_naming``)를 그대로 쓴다 —
     생성 실패한 사건은 아무것도 안 써서 이전 이름·요약이 남고, 다음 실행이 다시
     집는다. 건너뛴 사건이 있으면 1로 끝난다(무인 실행이 거짓 성공을 내지 않게).
+    실패한 사건은 기억해 두고 다음 실행에서 뒤로 미룬다(ARG-354).
     """
+    from argos.brain import resummarize_memory
     from argos.brain.event_backfill import (
         count_live_events,
         fetch_stale_events,
@@ -1539,7 +1541,12 @@ async def _resummarize_events(
 
     async with AsyncSessionLocal() as session:
         total = await count_live_events(session)
-        events = await fetch_stale_events(session, limit=limit, include_unsectioned=True)
+        events = await fetch_stale_events(
+            session,
+            limit=limit,
+            include_unsectioned=True,
+            retry_last=resummarize_memory.load_failed(),
+        )
         doc_count = sum(len(event.docs) for event in events)
         minutes = max(1, round(len(events) * RESUMMARIZE_SECONDS_PER_EVENT / 60)) if events else 0
         print(
@@ -1574,6 +1581,11 @@ async def _resummarize_events(
                 await client.unload("large")
             except Exception:  # noqa: BLE001
                 pass
+    failed = {failure.event_id for failure in result.failures}
+    resummarize_memory.record_run(
+        failed=failed,
+        succeeded=[e.event_id for e in events if e.event_id not in failed],
+    )
     for failure in result.failures:
         print(_skip_reason_line(failure.event_id, failure.title, failure.reason))
     print(

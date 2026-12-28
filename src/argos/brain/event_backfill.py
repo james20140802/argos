@@ -446,7 +446,10 @@ _RESUMMARIZE_TARGET = "(naming_stale IS TRUE OR title IS NULL OR sections IS NUL
 """ARG-308 ``resummarize-events`` 대상: 위에 더해 새 형식(소제목 상세)이 아직 없는 사건."""
 
 
-def _stale_events_sql(target: str):
+def _stale_events_sql(target: str, *, first_order: str = ""):
+    """``first_order``는 사건 순서 맨 앞에 끼우는 정렬 식(``{id}`` = 사건 id 열)."""
+    pick_first = first_order.format(id="id")
+    final_first = first_order.format(id="e.id")
     return text(
         f"""
     SELECT e.id AS event_id, e.updated_at AS event_updated_at,
@@ -469,17 +472,21 @@ def _stale_events_sql(target: str):
           SELECT id FROM tech_events
           WHERE merged_into_id IS NULL
             AND {target}
-          ORDER BY occurred_at ASC, id ASC
+          ORDER BY {pick_first}occurred_at ASC, id ASC
           LIMIT :limit
       )
-    ORDER BY e.occurred_at ASC, e.id ASC,
+    ORDER BY {final_first}e.occurred_at ASC, e.id ASC,
              ed.created_at DESC, i.published_at DESC NULLS LAST, i.id ASC
     """
     )
 
 
 _STALE_EVENTS_SQL = _stale_events_sql(_STALE_TARGET)
-_RESUMMARIZE_EVENTS_SQL = _stale_events_sql(_RESUMMARIZE_TARGET)
+_RESUMMARIZE_EVENTS_SQL = _stale_events_sql(
+    _RESUMMARIZE_TARGET,
+    # ARG-354: 안 해 본 사건(NULL) 먼저, 실패했던 사건은 ``retry_last`` 순서로 뒤에.
+    first_order="array_position(CAST(:retry_last AS uuid[]), {id}) NULLS FIRST, ",
+)
 """재명명 대상과 그 근거 문서를 한 번에 읽는다.
 
 툼스톤(``merged_into_id``가 채워진 사건)은 제외한다 — 흡수돼 더 이상
@@ -560,24 +567,25 @@ async def fetch_stale_events(
     *,
     limit: int | None = None,
     include_unsectioned: bool = False,
+    retry_last: Sequence[uuid.UUID] = (),
 ) -> list[StaleEvent]:
     """``naming_stale``이 섰거나 아직 무명인 (툼스톤 아닌) 사건들을 읽는다.
 
     ``include_unsectioned=True``(ARG-308 ``resummarize-events``)면 소제목 상세가
-    아직 없는(``sections IS NULL``) 사건까지 고른다.
+    아직 없는(``sections IS NULL``) 사건까지 고른다. 이때 ``retry_last``에 든
+    사건은 나머지 뒤로, 주어진 순서대로 간다(ARG-354). 빼지는 않는다.
     """
     from argos.config import settings
 
-    sql = _RESUMMARIZE_EVENTS_SQL if include_unsectioned else _STALE_EVENTS_SQL
-    rows = (
-        await session.execute(
-            sql,
-            {
-                "limit": limit if limit is not None else _NO_LIMIT,
-                "doc_max_chars": settings.user.event_summary.doc_max_chars,
-            },
-        )
-    ).all()
+    sql = _STALE_EVENTS_SQL
+    params: dict[str, object] = {
+        "limit": limit if limit is not None else _NO_LIMIT,
+        "doc_max_chars": settings.user.event_summary.doc_max_chars,
+    }
+    if include_unsectioned:
+        sql = _RESUMMARIZE_EVENTS_SQL
+        params["retry_last"] = list(retry_last)
+    rows = (await session.execute(sql, params)).all()
 
     grouped: dict[uuid.UUID, list[EvidenceDoc]] = {}
     versions: dict[uuid.UUID, datetime | None] = {}
