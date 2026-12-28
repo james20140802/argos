@@ -467,6 +467,35 @@ async def test_deleted_pair_is_asked_again(session_factory):
     assert len(await _rows(session_factory, ids)) == 1
 
 
+async def test_backward_and_equal_time_rows_are_deleted_without_changes(session_factory):
+    ids = await _seed(session_factory, 5)
+    # 0→1 정상, 2→3은 시각이 뒤집히고, 1→4는 시각이 같아진다.
+    await _save_pairs(session_factory, ids, (0, 1), (2, 3), (1, 4))
+    async with session_factory() as session:
+        (await session.get(TechEvent, ids[3])).occurred_at = _BASE + timedelta(days=1)
+        (await session.get(TechEvent, ids[4])).occurred_at = _BASE + timedelta(days=3)
+        await session.commit()
+
+    assert await _delete_changed(session_factory, ()) == 2
+
+    assert await _pairs(session_factory, ids) == {(0, 1)}
+
+
+async def test_full_event_set_loads_beyond_the_parameter_limit(session_factory):
+    first, second = await _seed(session_factory)
+    assert await _save(session_factory, first, second)
+    ids = [first, second, *(uuid.uuid4() for _ in range(40_000))]
+
+    async with session_factory() as session:
+        keys = await store.load_verdict_keys(session, ids)
+        members = await store.load_member_ids(session, ids)
+        texts = await store.load_event_texts(session, ids)
+
+    assert list(keys) == [(first, second)]
+    assert len(members) == len(ids) and len(members[first]) == 1
+    assert set(texts) == {first, second}
+
+
 def test_correct_events_judges_in_a_second_event_loop(monkeypatch, capsys):
     """훅을 바꾸지 않은 실제 경로: 첫 루프가 DB를 쓴 뒤 두 번째 루프에서 판정한다."""
     from sqlalchemy import text

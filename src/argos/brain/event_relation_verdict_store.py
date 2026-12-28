@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from datetime import timezone
 from typing import Iterable, Sequence
 
-from sqlalchemy import delete, func, or_, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import any_, delete, func, literal, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, UUID, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from argos.models.event_document import EventDocument
 from argos.models.event_relation import EventRelation, RelationVerdict
@@ -28,6 +29,11 @@ class EventText:
     title: str
     summary: str
     occurred_on: str  # YYYY-MM-DD
+
+
+def _among(column, ids: Iterable[uuid.UUID]):
+    """``column = ANY(:ids)``. 사건 전체를 넘겨도 바인드가 하나다(``IN``은 32,767개까지)."""
+    return column == any_(literal(list(ids), ARRAY(UUID(as_uuid=True))))
 
 
 async def relation_table_exists(session: AsyncSession) -> bool:
@@ -53,7 +59,7 @@ async def load_event_texts(
         select(
             TechEvent.id, TechEvent.title, TechEvent.summary, TechEvent.occurred_at
         ).where(
-            TechEvent.id.in_(list(event_ids)),
+            _among(TechEvent.id, event_ids),
             TechEvent.merged_into_id.is_(None),
             TechEvent.naming_stale.is_(False),
         )
@@ -76,7 +82,7 @@ async def load_member_ids(
     members: dict[uuid.UUID, list[uuid.UUID]] = {event_id: [] for event_id in ids}
     rows = await session.execute(
         select(EventDocument.event_id, EventDocument.tech_item_id).where(
-            EventDocument.event_id.in_(ids)
+            _among(EventDocument.event_id, ids)
         )
     )
     for event_id, item_id in rows:
@@ -97,7 +103,8 @@ async def load_verdict_keys(
             EventRelation.prompt_version,
             EventRelation.input_sha,
         ).where(
-            EventRelation.from_event_id.in_(ids), EventRelation.to_event_id.in_(ids)
+            _among(EventRelation.from_event_id, ids),
+            _among(EventRelation.to_event_id, ids),
         )
     )
     return {
@@ -135,7 +142,8 @@ async def save_verdict(
     순환을 막는 순서 규칙은 DB 제약이 아니라 여기가 지킨다.
 
     합침으로 사건 시각이 옮겨져(살아남은 사건 포함) 더는 후보가 아니게 된 쌍의 줄은
-    여기서 손대지 않는다 — 교정 뒤 ``delete_changed_relations``가 지운다.
+    여기서 손대지 않는다 — 교정 뒤 ``delete_changed_relations``가 지운다(그때 정리가
+    실패했어도 방향이 뒤집힌 줄은 다음 실행에서 지워진다).
     """
     rows = await session.execute(
         select(TechEvent.id, TechEvent.occurred_at).where(
@@ -177,11 +185,24 @@ async def delete_changed_relations(
 ) -> int:
     """합쳐지거나 갈라진 사건이 낀 줄을 지우고 지운 줄 수를 돌려준다.
 
-    ``changed_event_ids``에 더해 지금 툼스톤인 사건이 낀 줄도 지운다 — 지난 실행에서
-    정리가 돌지 못했어도 여기서 지워진다.
+    ``changed_event_ids``에 더해, 지금 툼스톤인 사건이 낀 줄과 ``from``이 ``to``보다
+    이르지 않은 줄도 지운다. 지난 실행에서 정리가 돌지 못했어도 여기서 지워진다 —
+    기존 사건의 ``occurred_at``은 합침·가름만 옮기는데, 뒤집힌 줄이 남으면 순환이
+    저장될 수 있다.
     """
     changed = list(changed_event_ids)
     tombstones = select(TechEvent.id).where(TechEvent.merged_into_id.is_not(None))
+    earlier, later = aliased(TechEvent), aliased(TechEvent)
+    not_forward = (
+        select(earlier.id)
+        .where(
+            earlier.id == EventRelation.from_event_id,
+            later.id == EventRelation.to_event_id,
+            earlier.occurred_at >= later.occurred_at,
+        )
+        .correlate(EventRelation)
+        .exists()
+    )
     result = await session.execute(
         delete(EventRelation)
         .where(
@@ -190,6 +211,7 @@ async def delete_changed_relations(
                 EventRelation.to_event_id.in_(changed),
                 EventRelation.from_event_id.in_(tombstones),
                 EventRelation.to_event_id.in_(tombstones),
+                not_forward,
             )
         )
         .execution_options(synchronize_session=False)

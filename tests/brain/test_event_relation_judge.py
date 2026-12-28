@@ -352,28 +352,80 @@ def _candidate_order(world) -> list[tuple[uuid.UUID, uuid.UUID]]:
     ]
 
 
-async def test_first_timeout_skips_pair_second_stops(world):
-    world.events = _five_pairs()
-    slow = _infra_error(httpx.ReadTimeout("slow"))
-    ok = _answer("SEQUEL", "이어진다.")
+def _slow() -> OllamaInfraError:
+    return _infra_error(httpx.ReadTimeout("slow"))
 
-    client = _Client([slow])
+
+def _pairs_of(count: int) -> list[EventFeatures]:
+    later = [_event(n, day=10 + n * 0.01, vector=_at(0.6)) for n in range(2, count + 2)]
+    return [_event(1, day=0), *later]
+
+
+async def test_timed_out_pair_is_skipped_and_the_rest_are_asked(world):
+    world.events = _five_pairs()
+    client = _Client([_slow()])
+
     report = await world.run(client)
 
     assert len(client.queries) == 5
     assert world.asked() == _candidate_order(world)[1:]
     assert (report.asked, report.timed_out, report.failure) == (4, 1, None)
 
-    world.saved.clear()
-    world.rows.clear()
-    client = _Client([slow, ok, slow])
+
+@pytest.mark.parametrize(
+    "between", [_answer("SEQUEL", "이어진다."), "알 수 없는 답"], ids=["ok", "unreadable"]
+)
+async def test_timeouts_with_an_answer_between_do_not_stop(world, between):
+    world.events = _five_pairs()
+    client = _Client([_slow(), between, _slow()])
+
+    report = await world.run(client)
+
+    assert len(client.queries) == 5
+    assert (report.asked, report.timed_out, report.failure) == (3, 2, None)
+
+
+async def test_two_timeouts_in_a_row_stop(world):
+    world.events = _five_pairs()
+    client = _Client([_answer("SEQUEL", "이어진다."), _slow(), _slow()])
+
     report = await world.run(client)
 
     assert len(client.queries) == 3
     assert len(world.saved) == 1
-    assert (report.asked, report.timed_out) == (1, 1)
     assert report.failure == "모델 응답 시간 초과"
     assert client.unloads == ["small"]
+
+
+async def test_total_timeout_limit_stops(world):
+    assert (judge.MAX_CONSECUTIVE_TIMEOUTS, judge.MAX_TOTAL_TIMEOUTS) == (2, 5)
+    world.events = _pairs_of(12)
+    ok = _answer("SEQUEL", "이어진다.")
+    client = _Client([_slow(), ok] * 6)
+
+    report = await world.run(client)
+
+    assert len(client.queries) == 9  # 다섯 번째 시간 초과에서 멈춘다
+    assert len(world.saved) == 4
+    assert report.failure == "모델 응답 시간 초과"
+
+
+async def test_members_are_loaded_before_texts(world, monkeypatch):
+    # 사이에 문서가 붙으면 옛 해시가 남아 다시 묻는다(새 해시 아래 낡은 판정이 아니라).
+    world.events = _five_pairs()
+    order: list[str] = []
+    for name in ("load_member_ids", "load_event_texts"):
+        real = getattr(store, name)
+
+        async def _spy(session, ids, name=name, real=real):
+            order.append(name)
+            return await real(session, ids)
+
+        monkeypatch.setattr(store, name, _spy)
+
+    await world.run(_Client())
+
+    assert order == ["load_member_ids", "load_event_texts"]
 
 
 # --- 재사용 (ARG-343) --------------------------------------------------------

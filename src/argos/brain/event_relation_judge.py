@@ -32,6 +32,8 @@ PROMPT_VERSION = "1"
 
 SUMMARY_CHARS = 600
 REASON_CHARS = 500
+MAX_CONSECUTIVE_TIMEOUTS = 2
+MAX_TOTAL_TIMEOUTS = 5
 
 _PROMPT = """\
 Two news events are shown with their dates. Decide whether the LATER event is a \
@@ -165,8 +167,9 @@ async def judge_relations(
 ) -> RelationJudgeReport:
     """구간 안 후보를 상한까지 묻고 판정마다 커밋한다. 재사용 쌍은 상한에 세지 않는다.
 
-    첫 실패에서 멈춘다(연결이 끊겼으면 남은 쌍도 실패한다). 응답 시간 초과만 첫
-    번째는 그 쌍을 건너뛰고, 두 번째에서 멈춘다. 그때까지 저장한 판정은 남는다.
+    첫 실패에서 멈춘다(연결이 끊겼으면 남은 쌍도 실패한다). 응답 시간 초과만 그 쌍을
+    건너뛰고, 답 없이 ``MAX_CONSECUTIVE_TIMEOUTS``번 이어지거나 한 실행에서
+    ``MAX_TOTAL_TIMEOUTS``번이 되면 멈춘다. 그때까지 저장한 판정은 남는다.
     세션은 읽기가 끝나면 닫아 모델을 기다리는 동안 트랜잭션을 잡지 않는다.
     """
     started = time.monotonic()
@@ -196,8 +199,9 @@ async def judge_relations(
         ids: set[uuid.UUID] = {
             event.event_id for pair in pairs for event in (pair.earlier, pair.later)
         }
-        texts = await store.load_event_texts(session, ids) if ids else {}
+        # 문서 목록을 먼저 읽는다 — 사이에 문서가 붙으면 옛 해시가 남아 다시 묻게 된다.
         members = await store.load_member_ids(session, ids) if ids else {}
+        texts = await store.load_event_texts(session, ids) if ids else {}
         verdict_keys = await store.load_verdict_keys(session, ids) if ids else {}
 
     shas = {
@@ -219,7 +223,7 @@ async def judge_relations(
     ]
     picked = named[: config.relation_judge_max_pairs]
 
-    asked = unreadable = stale = timed_out = 0
+    asked = unreadable = stale = timed_out = timeouts_in_a_row = 0
     saved = {RelationVerdict.FOLLOWS: 0, RelationVerdict.NOT_FOLLOWS: 0}
     failure: str | None = None
     attempted = False
@@ -242,12 +246,19 @@ async def judge_relations(
                     format=response_schema(),
                 )
             except OllamaInfraError as exc:
-                # 한 쌍이 늘 느려도 뒤 쌍은 물어야 한다. 두 번째면 멈춘다.
-                if not is_model_timeout(exc) or timed_out:
+                if not is_model_timeout(exc):
                     raise
+                # 늘 느린 쌍이 있어도 뒤 쌍은 물어야 한다. 모델이 멎었으면 멈춘다.
                 timed_out += 1
+                timeouts_in_a_row += 1
+                if (
+                    timeouts_in_a_row >= MAX_CONSECUTIVE_TIMEOUTS
+                    or timed_out >= MAX_TOTAL_TIMEOUTS
+                ):
+                    raise
                 logger.warning("relation judge: timeout for %s/%s", from_id, to_id)
                 continue
+            timeouts_in_a_row = 0
             asked += 1
             parsed = parse_answer(answer)
             if parsed is None:

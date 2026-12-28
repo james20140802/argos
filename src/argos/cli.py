@@ -2633,6 +2633,8 @@ def _cmd_correct_events(args: argparse.Namespace) -> int:
         elif cleaned > 0:
             print(f"이어진 사건 정리: {cleaned}줄 지움")
         if judge:
+            # 판정 중에 프로세스가 죽어도 커밋한 교정의 보고는 로그에 남긴다.
+            sys.stdout.flush()
             _run_relation_judge()
     return EXIT_OK
 

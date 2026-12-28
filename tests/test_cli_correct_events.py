@@ -4,6 +4,7 @@ DB가 필요한 경로(후보 계산·반영)는 모듈 속성 훅을 가짜로 
 """
 from __future__ import annotations
 
+import sys
 import uuid
 
 import pytest
@@ -384,3 +385,22 @@ def test_cleanup_skipped_on_dry_run_failure_and_missing_libs(
     cleaned = fake_cleanup(1)
     main(["correct-events", *extra, *PERIOD])
     assert cleaned["calls"] == 0
+
+
+def test_correction_report_is_flushed_before_judge(
+    monkeypatch, fake_recluster, fake_apply, capsys
+):
+    """판정 중에 프로세스가 죽어도 교정 보고는 launchd 로그에 남는다."""
+    _enable_judge(monkeypatch)
+    fake_recluster(_candidates())
+    fake_apply(CorrectionResult())
+    order: list[str] = []
+
+    async def _judge():
+        order.append("judge")
+        return RelationJudgeReport(model="m")
+
+    monkeypatch.setattr(cli_module, "_judge_relations_for_cli", _judge)
+    monkeypatch.setattr(sys.stdout, "flush", lambda: order.append("flush"))
+    assert main(["correct-events", *PERIOD]) == 0
+    assert order[:2] == ["flush", "judge"]
