@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import select as _select
 
 from argos.config import TaxonomyConfig, settings
 from argos.models.role_assignment import AssignmentSource
@@ -886,3 +887,308 @@ async def test_events_and_documents_are_untouched_by_report() -> None:
             assert await _state() == before
         finally:
             await _delete_event(Session, event_id)
+
+
+# --- ARG-349: "다른 기술이 하나로 합쳐졌어요" ----------------------------------
+
+_ALIAS_EVIDENCE = {"edges": [{"rule": "Spacing", "a": "x", "b": "y"}]}
+
+
+async def _merged(Session, entity_id, alias_id):
+    from argos.services.classification_report import report_wrongly_merged
+
+    async with Session() as s:
+        return await report_wrongly_merged(s, entity_id, alias_id)
+
+
+async def _alias_rows(Session, ns) -> dict:
+    from sqlalchemy import select
+
+    from argos.models.entity_alias import EntityAlias
+
+    async with Session() as s:
+        rows = (
+            await s.execute(
+                select(EntityAlias).where(EntityAlias.alias_entity_id.in_(ns.entity_ids))
+            )
+        ).scalars().all()
+    return {r.alias_entity_id: (r.canonical_entity_id, r.rule.value, r.evidence) for r in rows}
+
+
+async def _page(Session, entity_id):
+    from argos.web.services.technology import fetch_tech_page
+
+    async with Session() as s:
+        return await fetch_tech_page(s, entity_id)
+
+
+async def _prepare_alias(Session, ns) -> None:
+    """심어 둔 별칭에 규칙·근거·프로필 내용·배정을 채운다."""
+    from sqlalchemy import update
+
+    from argos.models.entity_alias import AliasRule, EntityAlias
+    from argos.models.role_assignment import RoleAssignment
+    from argos.models.technology_profile import TechnologyProfile
+
+    async with Session() as s:
+        await s.execute(
+            update(EntityAlias)
+            .where(EntityAlias.alias_entity_id == ns.alias)
+            .values(rule=AliasRule.SPACING, evidence=_ALIAS_EVIDENCE)
+        )
+        await s.execute(
+            update(TechnologyProfile)
+            .where(TechnologyProfile.entity_id == ns.alias)
+            .values(description="옛 설명", described_doc_count=3)
+        )
+        s.add(
+            RoleAssignment(
+                entity_id=ns.alias, branch_id=ns.b, evidence=EVIDENCE, assigned_at=ASSIGNED_AT
+            )
+        )
+        await s.commit()
+
+
+async def test_detach_removes_alias_and_name_from_page() -> None:
+    from argos.models.classification_report import ReportKind
+    from argos.models.entity_pair_block import PairBlockKind
+
+    async with _seeded() as (Session, ns):
+        before = await _page(Session, ns.tech)
+        assert [r.entity_id for r in before.alias_refs] == [ns.alias]
+        assert f"zzarg346 alias {ns.sfx}" in before.aliases
+        rid = await _merged(Session, ns.tech, ns.alias)
+        page = await _page(Session, ns.tech)
+        assert page.alias_refs == () and f"zzarg346 alias {ns.sfx}" not in page.aliases
+        assert await _alias_rows(Session, ns) == {}
+        (block,) = await _blocks(Session, ns)
+        assert block.kind == PairBlockKind.NOT_ALIAS
+        assert {block.low_entity_id, block.high_entity_id} == {ns.tech, ns.alias}
+        (rep,) = await _reports(Session, ns.tech)
+        assert (rep.id, rep.kind, rep.other_entity_id) == (rid, ReportKind.WRONGLY_MERGED, ns.alias)
+        assert rep.other_name == f"zzarg346 alias {ns.sfx}"
+        with pytest.raises(Exception, match="뗄 수 없는 이름이에요."):
+            await _merged(Session, ns.tech, ns.alias)
+        assert len(await _reports(Session, ns.tech)) == 1
+
+
+async def test_detached_name_with_stale_profile_has_no_page_until_night() -> None:
+    async with _seeded() as (Session, ns):
+        await _prepare_alias(Session, ns)
+        await _merged(Session, ns.tech, ns.alias)
+        assert await _page(Session, ns.alias) is None
+        assert await _profile(Session, ns.alias) is None
+        assert await _row(Session, ns.alias) is None
+
+
+async def test_detached_spelling_not_listed_when_canonical_pattern_matches_it() -> None:
+    from sqlalchemy import update
+
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.entity import Entity
+    from argos.models.entity_alias import AliasRule, EntityAlias
+    from argos.models.tech_item import TechItem
+
+    async with _seeded() as (Session, ns):
+        key, other = f"zzarg{ns.sfx}node js", f"zzarg{ns.sfx}nodejs"
+        async with Session() as s:
+            await s.execute(
+                update(Entity).where(Entity.id == ns.tech).values(name=key, normalized_key=key)
+            )
+            detached = Entity(name=other, normalized_key=other)
+            s.add(detached)
+            await s.flush()
+            ns.entity_ids.append(detached.id)
+            s.add(EntityAlias(alias_entity_id=detached.id, canonical_entity_id=ns.tech, rule=AliasRule.SPACING))
+            item = await s.scalar(
+                _select(DocumentEntity.tech_item_id)
+                .where(DocumentEntity.entity_id == ns.tech)
+            )
+            await s.execute(
+                update(TechItem)
+                .where(TechItem.id == item)
+                .values(raw_content=f"{other.upper()} {other.upper()} and {key}")
+            )
+            await s.commit()
+        assert (await _page(Session, ns.tech)).name == other.upper()
+        await _merged(Session, ns.tech, detached.id)
+        page = await _page(Session, ns.tech)
+        assert page.name == key
+        assert not [n for n in page.aliases if n.casefold() == other]
+
+
+async def test_detach_undo_restores_alias_rule_evidence_profile_assignment() -> None:
+    async with _seeded() as (Session, ns):
+        await _prepare_alias(Session, ns)
+        alias = (await _alias_rows(Session, ns))[ns.alias]
+        profile, row = await _profile(Session, ns.alias), await _row(Session, ns.alias)
+        rid = await _merged(Session, ns.tech, ns.alias)
+        async with Session() as s:  # 그 사이 생긴 프로필은 버린다
+            from argos.models.technology_profile import TechnologyProfile, TechVerdict
+
+            s.add(TechnologyProfile(entity_id=ns.alias, verdict=TechVerdict.NOT_TECHNOLOGY))
+            await s.commit()
+        await _undo(Session, rid)
+        assert (await _alias_rows(Session, ns))[ns.alias] == alias
+        assert await _profile(Session, ns.alias) == profile
+        assert await _row(Session, ns.alias) == row
+        assert await _blocks(Session, ns) == []
+
+
+@pytest.mark.parametrize("change", ["canonical_folded", "name_folded", "name_is_canonical"])
+async def test_detach_undo_refused_when_group_changed(change) -> None:
+    from argos.models.entity_alias import AliasRule, EntityAlias
+
+    async with _seeded() as (Session, ns):
+        rid = await _merged(Session, ns.tech, ns.alias)
+        third = await _add_tech(Session, ns, "third")
+        pair = {
+            "canonical_folded": (ns.tech, third),
+            "name_folded": (ns.alias, third),
+            "name_is_canonical": (third, ns.alias),
+        }[change]
+        async with Session() as s:
+            s.add(EntityAlias(alias_entity_id=pair[0], canonical_entity_id=pair[1], rule=AliasRule.SPACING))
+            await s.commit()
+        rows = await _alias_rows(Session, ns)
+        with pytest.raises(Exception, match="그 사이 이름 묶음이 바뀌어 되돌릴 수 없어요."):
+            await _undo(Session, rid)
+        assert await _alias_rows(Session, ns) == rows
+        assert len(await _blocks(Session, ns)) == 1
+
+
+async def test_detach_undo_refused_after_newer_report_on_detached_name() -> None:
+    from argos.models.technology_profile import TechnologyProfile, TechVerdict
+
+    async with _seeded() as (Session, ns):
+        rid = await _merged(Session, ns.tech, ns.alias)
+        async with Session() as s:
+            s.add(TechnologyProfile(entity_id=ns.alias, verdict=TechVerdict.TECHNOLOGY))
+            await s.commit()
+        await _not_tech(Session, ns.alias)
+        with pytest.raises(Exception, match="그 뒤에 다시 신고해서"):
+            await _undo(Session, rid)
+        assert await _alias_rows(Session, ns) == {}
+
+
+async def test_record_only_report_and_undo() -> None:
+    async with _seeded() as (Session, ns):
+        other = await _add_tech(Session, ns, "solo")
+        rid = await _merged(Session, other, None)
+        assert await _merged(Session, other, None) == rid  # 겹치지 않는다
+        (rep,) = await _reports(Session, other)
+        assert (rep.other_entity_id, rep.other_name, rep.before) == (None, None, {})
+        assert await _blocks(Session, ns) == []
+        await _undo(Session, rid)
+        (rep,) = await _reports(Session, other)
+        assert rep.reverted_at is not None
+
+
+async def test_post_without_alias_when_aliases_exist_is_refused() -> None:
+    async with _seeded() as (Session, ns):
+        with pytest.raises(Exception, match="뗄 이름을 골라 주세요."):
+            await _merged(Session, ns.tech, None)
+        with pytest.raises(Exception, match="뗄 수 없는 이름이에요."):
+            await _merged(Session, ns.tech, ns.company)
+        with pytest.raises(Exception, match="이 기술은 신고할 수 없어요."):
+            await _merged(Session, ns.alias, None)
+        assert await _reports(Session, ns.tech) == []
+
+
+async def test_apply_aliases_does_not_reattach_detached_name() -> None:
+    from sqlalchemy import update
+
+    from argos.brain import alias_store
+    from argos.models.entity import Entity
+
+    async with _seeded() as (Session, ns):
+        key, spaced = f"zzarg{ns.sfx}hug face", f"zzarg{ns.sfx}hugface"
+        async with Session() as s:
+            await s.execute(update(Entity).where(Entity.id == ns.tech).values(name=key, normalized_key=key))
+            await s.execute(
+                update(Entity).where(Entity.id == ns.alias).values(name=spaced, normalized_key=spaced)
+            )
+            await s.commit()
+
+        def _mine(plan):
+            return [link for link in plan.added if link.alias_id in ns.entity_ids]
+
+        await _merged(Session, ns.tech, ns.alias)
+        async with Session() as s:
+            assert _mine(await alias_store.plan_aliases(s)) == []
+        rid = (await _reports(Session, ns.tech))[0].id
+        await _undo(Session, rid)
+        # 신고 전에 세운 계획도 쓰기 단계에서 걸린다.
+        from argos.models.entity_alias import EntityAlias
+        from sqlalchemy import delete
+
+        async with Session() as s:
+            await s.execute(delete(EntityAlias).where(EntityAlias.alias_entity_id == ns.alias))
+            await s.commit()
+        async with Session() as s:
+            stale = await alias_store.plan_aliases(s)
+        links = tuple(_mine(stale))
+        assert len(links) == 1
+        stale = alias_store.AliasPlan(added=links, removed=(), unchanged=0, held=(), groups=1)
+        async with Session() as s:
+            from argos.models.entity_alias import AliasRule
+
+            s.add(EntityAlias(alias_entity_id=ns.alias, canonical_entity_id=ns.tech, rule=AliasRule.SPACING))
+            await s.commit()
+        await _merged(Session, ns.tech, ns.alias)
+        async with Session() as s:
+            assert await alias_store.apply_aliases(s, stale) == 0
+            await s.commit()
+        assert await _alias_rows(Session, ns) == {}
+
+
+async def test_detached_name_is_first_target_and_ignores_min_documents() -> None:
+    from argos.brain.tech_classify_store import load_name_rows, select_targets
+    from argos.models.document_entity import DocumentEntity
+
+    async with _seeded() as (Session, ns):
+        async with Session() as s:
+            item = await s.scalar(
+                _select(DocumentEntity.tech_item_id)
+                .where(DocumentEntity.entity_id == ns.tech)
+            )
+            s.add(DocumentEntity(tech_item_id=item, entity_id=ns.alias))
+            await s.commit()
+        await _merged(Session, ns.tech, ns.alias)
+        async with Session() as s:
+            rows = await load_name_rows(s)
+        picked = select_targets(rows, TaxonomyConfig(min_documents=50))
+        assert (picked[0][0].entity_id, picked[0][1]) == (ns.alias, True)
+        assert picked[0][0].detached
+
+
+async def test_write_plan_skips_a_name_that_is_an_alias_again() -> None:
+    from argos.brain.tech_classify_store import write_plan
+
+    async with _seeded(assign=False) as (Session, ns):
+        rid = await _merged(Session, ns.tech, ns.alias)
+        plan = _overwrite_plan(ns.alias, ns.c)  # 떼어진 동안 세운 계획
+        await _undo(Session, rid)
+        profile = await _profile(Session, ns.alias)
+        async with Session() as s:
+            assert await write_plan(s, plan) == 0
+            await s.commit()
+        assert await _profile(Session, ns.alias) == profile
+        assert await _row(Session, ns.alias) is None
+
+
+async def test_alias_names_works_without_block_table() -> None:
+    from sqlalchemy import text
+
+    from argos.brain import alias_store
+    from argos.brain.tech_classify_store import load_name_rows
+    from argos.services.technology_names import names_for
+
+    async with _seeded() as (Session, ns):
+        async with Session() as s:  # 커밋하지 않는다 — 표는 되살아난다
+            await s.execute(text("DROP TABLE entity_pair_blocks"))
+            plan = await alias_store.plan_aliases(s)
+            await alias_store.apply_aliases(s, plan)
+            assert await load_name_rows(s)
+            assert await names_for(s, ns.name) is not None
+            await s.rollback()

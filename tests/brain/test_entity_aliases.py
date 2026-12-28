@@ -482,3 +482,58 @@ def test_plan_keeps_merging_spacing_variants_alongside_the_new_holds():
     added = {(link.alias_key, link.canonical_key) for link in plan.added}
     assert ("huggingface", "hugging face") in added
     assert not any(alias in {"openai anthropic", "codex claude code", "omni"} for alias, _ in added)
+
+
+# --- ARG-349: 사람이 끊은 쌍 ---------------------------------------------------
+
+
+def _blocked_plan(keys, blocked, existing=(), docs=None):
+    from dataclasses import replace
+
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts=docs or {},
+        texts=(),
+        existing=tuple(ea.ExistingAlias(ids[a], ids[c], ea.AliasRule.SPACING) for a, c in existing),
+    )
+    if blocked:
+        inputs = replace(
+            inputs, blocked=frozenset(frozenset((ids[a], ids[b])) for a, b in blocked)
+        )
+    return ea.compute_alias_plan(inputs), ids
+
+
+def _resulting(plan, existing):
+    pairs = set(existing)
+    pairs -= {(link.alias_key, link.canonical_key) for link in plan.removed}
+    pairs |= {(link.alias_key, link.canonical_key) for link in plan.added}
+    return pairs
+
+
+def test_alias_plan_never_groups_blocked_pair_even_through_third_name():
+    # 셋 다 공백 변형. 간선은 모두 첫 키("a bc")를 지나 뭉친다.
+    keys = ["a bc", "ab c", "abc"]
+    plan, _ = _blocked_plan(keys, [("abc", "ab c")], docs={"abc": 9})
+    members = {link.alias_key for link in plan.added} | {link.canonical_key for link in plan.added}
+    assert not {"abc", "ab c"} <= members
+
+
+def test_alias_plan_keeps_third_name_with_current_canonical():
+    # "a bc"를 거치는 간선뿐이라 순서가 없으면 뗀 이름("ab c")이 먼저 붙는다.
+    keys = ["a bc", "ab c", "abc"]
+    existing = [("a bc", "abc")]
+    plan, _ = _blocked_plan(
+        keys, [("ab c", "abc")], existing=existing, docs={"abc": 9, "a bc": 1, "ab c": 5}
+    )
+    assert _resulting(plan, existing) == {("a bc", "abc")}
+
+
+def test_alias_plan_unchanged_without_blocks():
+    inputs, _ = _inputs()
+    from dataclasses import replace
+
+    assert ea.compute_alias_plan(replace(inputs, blocked=frozenset())) == ea.compute_alias_plan(inputs)
+    keys = ["a bc", "ab c", "abc"]
+    plan, _ = _blocked_plan(keys, [], docs={"abc": 9})
+    assert _resulting(plan, []) == {("a bc", "abc"), ("ab c", "abc")}

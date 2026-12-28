@@ -1,0 +1,13 @@
+{# "다른 기술이 하나로 합쳐졌어요" 뗄 이름 선택지 (ARG-349). #}
+{% macro choice(query, label) -%}
+<button type="button" class="branch-choice" data-report-action hx-post="/tech/{{ tech.entity_id }}/report/merged{{ query }}" hx-target="#tech-page" hx-swap="outerHTML" hx-sync="closest .more-menu:drop" hx-disabled-elt="this">{{ label }}</button>
+{%- endmacro %}
+<div class="branch-picker" role="group" aria-label="떼어낼 이름">
+  <p class="branch-picker__parent">떼어낼 이름</p>
+  {% for ref in tech.alias_refs %}
+  {{ choice("?alias_id=" ~ ref.entity_id, ref.name) }}
+  {% else %}
+  {# 그 사이 붙은 이름이 없어졌다. #}
+  {{ choice("", "뗄 이름 없이 기록만 하기") }}
+  {% endfor %}
+</div>

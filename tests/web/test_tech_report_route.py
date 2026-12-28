@@ -12,7 +12,12 @@ from starlette.testclient import TestClient
 
 from argos.web.app import _get_session, build_web_app
 from argos.web.services.similar import SimilarTech
-from argos.web.services.technology import BranchChoiceGroup, BranchRef, TechPageView
+from argos.web.services.technology import (
+    BranchChoiceGroup,
+    BranchRef,
+    TechPageView,
+    TechRef,
+)
 
 GENERIC = "반영하지 못했어요. 잠시 뒤 다시 시도해 주세요."
 
@@ -43,6 +48,8 @@ class _World:
         self.neighbor_id = uuid.uuid4()
         self.blocked: list = []
         self.not_tech: list = []
+        self.alias_refs: tuple = ()
+        self.merged: list = []
         self.kind = None
         self.report_entity_id = self.entity_id
         self.aliases: dict = {}  # 저장된 id -> 그 사이 바뀐 대표 id
@@ -55,7 +62,7 @@ class _World:
     def view(self) -> TechPageView:
         return TechPageView(
             entity_id=self.entity_id, name="Claude Duet", description=None,
-            branch_path=self.path, aliases=(), events=(),
+            branch_path=self.path, aliases=(), events=(), alias_refs=self.alias_refs,
         )
 
 
@@ -120,6 +127,14 @@ def _client(monkeypatch, world: _World) -> TestClient:
         world.not_tech.append(entity_id)
         return world.report_id
 
+    async def _merge(session, entity_id, alias_id):
+        if world.fail:
+            raise world.fail
+        world.merged.append((entity_id, alias_id))
+        if alias_id is not None:
+            world.alias_refs = ()
+        return world.report_id
+
     async def _undo(session, report_id):
         if world.fail:
             raise world.fail
@@ -144,6 +159,7 @@ def _client(monkeypatch, world: _World) -> TestClient:
         ("report_wrong_branch", _report),
         ("report_not_similar", _block),
         ("report_not_technology", _not_tech),
+        ("report_wrongly_merged", _merge),
         ("undo_report", _undo),
     ):
         monkeypatch.setattr(f"argos.web.app.{name}", fake)
@@ -500,3 +516,98 @@ def test_base_has_app_flash_slot(monkeypatch):
     slot = '<div id="app-flash" aria-live="polite"></div>'
     assert slot in body
     assert body.index("<main") < body.index(slot) < body.index('id="tech-page"')
+
+
+# --- ARG-349: "다른 기술이 하나로 합쳐졌어요" -----------------------------------
+
+
+def _merged_url(world) -> str:
+    return f"/tech/{world.entity_id}/report/merged"
+
+
+def _with_aliases(world) -> tuple:
+    world.alias_refs = (
+        TechRef(entity_id=uuid.uuid4(), name="Scion-35B"),
+        TechRef(entity_id=uuid.uuid4(), name="Scion Two"),
+    )
+    return world.alias_refs
+
+
+def test_menu_opens_picker_when_aliases_exist_and_posts_directly_otherwise(monkeypatch):
+    w = _World()
+    client = _client(monkeypatch, w)
+    direct = _button(client.get(f"/tech/{w.entity_id}").text, "/report/merged")
+    for needle in (
+        f'hx-post="{_merged_url(w)}"', 'hx-target="#tech-page"', 'hx-swap="outerHTML"',
+        "data-report-action", 'hx-sync="closest .more-menu:drop"', 'hx-disabled-elt="this"',
+        "다른 기술이 하나로 합쳐졌어요",
+    ):
+        assert needle in direct, needle
+    _with_aliases(w)
+    body = client.get(f"/tech/{w.entity_id}").text
+    opener = _button(body, "/report/merged")
+    for needle in (f'hx-get="{_merged_url(w)}"', 'hx-target="#merged-panel"', "data-report-action"):
+        assert needle in opener, needle
+    assert "hx-post" not in opener and 'id="merged-panel"' in body
+
+
+def test_picker_lists_aliases_and_writes_nothing(monkeypatch):
+    w = _World()
+    refs = _with_aliases(w)
+    resp = _client(monkeypatch, w).get(_merged_url(w))
+    assert resp.status_code == 200 and "<html" not in resp.text
+    for ref in refs:
+        button = _button(resp.text, f"alias_id={ref.entity_id}")
+        for needle in (
+            ref.name, "data-report-action", 'hx-target="#tech-page"',
+            'hx-sync="closest .more-menu:drop"', 'hx-disabled-elt="this"',
+        ):
+            assert needle in button, needle
+    assert w.merged == []
+
+
+def test_post_detach_shows_night_notice_and_undo(monkeypatch):
+    w = _World()
+    ref = _with_aliases(w)[0]
+    resp = _client(monkeypatch, w).post(f"{_merged_url(w)}?alias_id={ref.entity_id}")
+    assert resp.status_code == 200
+    for needle in (
+        "반영했어요", "페이지는 다음 밤 처리 뒤에 생깁니다", "되돌리기",
+        f"/reports/{w.report_id}/undo", 'id="tech-page"',
+    ):
+        assert needle in resp.text, needle
+    assert w.merged == [(w.entity_id, ref.entity_id)]
+
+
+def test_record_only_shows_recorded_message(monkeypatch):
+    w = _World()
+    resp = _client(monkeypatch, w).post(_merged_url(w))
+    assert "기록했어요" in resp.text and "반영했어요" not in resp.text
+    assert f"/reports/{w.report_id}/undo" in resp.text
+    assert w.merged == [(w.entity_id, None)]
+
+
+def test_merged_failure_keeps_page_and_shows_one_line(monkeypatch):
+    from argos.services.classification_report import ReportError
+
+    for exc, message in ((RuntimeError("secret boom"), GENERIC), (ReportError("이유 한 줄"), "이유 한 줄")):
+        for method in ("post", "get"):
+            w = _World()
+            _with_aliases(w)
+            client = _client(monkeypatch, w)
+            if method == "get":
+                async def _boom(session, canonical_id, exc=exc):
+                    raise exc
+
+                monkeypatch.setattr("argos.web.app.fetch_tech_page", _boom)
+                resp = client.get(_merged_url(w))
+            else:
+                w.fail = exc
+                resp = client.post(f"{_merged_url(w)}?alias_id={uuid.uuid4()}")
+            _assert_one_line(resp, message)
+            assert "secret boom" not in resp.text
+    w = _World()
+    client = _client(monkeypatch, w)
+    _assert_one_line(client.post(f"{_merged_url(w)}?alias_id=junk"), "뗄 수 없는 이름이에요.")
+    _assert_one_line(client.post("/tech/not-a-uuid/report/merged"), "이 기술을 찾을 수 없어요.")
+    assert w.merged == []

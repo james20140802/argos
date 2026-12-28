@@ -99,6 +99,8 @@ class TechPageView:
     branch_path: tuple[BranchRef, ...]
     aliases: tuple[str, ...]
     events: tuple[TechEventRef, ...]
+    # 떼어낼 수 있는 이름 — ``entity_aliases``에 붙은 것들, 이름순 (ARG-349).
+    alias_refs: tuple[TechRef, ...] = ()
 
 
 async def resolve_canonical_id(
@@ -167,16 +169,18 @@ async def fetch_tech_page(
     name = names.display if names is not None else entity.name
     aliases = names.aliases if names is not None else ()
 
-    member_ids = [canonical_id]
-    member_ids += list(
-        (
-            await session.execute(
-                select(EntityAlias.alias_entity_id).where(
-                    EntityAlias.canonical_entity_id == canonical_id
-                )
-            )
-        ).scalars()
+    attached = (
+        await session.execute(
+            select(Entity.id, Entity.name)
+            .join(EntityAlias, EntityAlias.alias_entity_id == Entity.id)
+            .where(EntityAlias.canonical_entity_id == canonical_id)
+        )
+    ).all()
+    alias_refs = sorted(
+        (TechRef(entity_id=i, name=n) for i, n in attached),
+        key=lambda t: (t.name.casefold(), str(t.entity_id)),
     )
+    member_ids = [canonical_id, *(t.entity_id for t in alias_refs)]
     events = (
         await session.execute(
             select(TechEvent)
@@ -197,6 +201,7 @@ async def fetch_tech_page(
         description=profile.description or None,
         branch_path=await _branch_path(session, canonical_id),
         aliases=tuple(aliases),
+        alias_refs=tuple(alias_refs),
         events=tuple(
             TechEventRef(
                 id=e.id,

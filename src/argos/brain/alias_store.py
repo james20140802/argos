@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from argos.brain.entity_aliases import (
     AliasInputs,
+    AliasLink,
     AliasPlan,
     EntityRow,
     ExistingAlias,
@@ -27,6 +28,7 @@ from argos.brain.entity_store import name_document_frequency
 from argos.config import settings
 from argos.models.entity import Entity
 from argos.models.entity_alias import AliasRule, EntityAlias
+from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
 from argos.models.tech_item import TechItem
 
 _INSERT_CHUNK = 1000
@@ -40,6 +42,26 @@ async def alias_table_exists(session: AsyncSession) -> bool:
     return (
         await session.scalar(text("SELECT to_regclass('public.entity_aliases') IS NOT NULL"))
     ) is True
+
+
+async def blocked_alias_pairs(session: AsyncSession) -> frozenset[frozenset[uuid.UUID]]:
+    """사람이 "같은 기술이 아니다"로 끊은 쌍 (ARG-349).
+
+    마이그레이션(ARG-345) 전 DB에는 표가 없다 — 끊은 쌍 없음으로 본다.
+    """
+    exists = await session.scalar(
+        text("SELECT to_regclass('public.entity_pair_blocks') IS NOT NULL")
+    )
+    if exists is not True:
+        return frozenset()
+    rows = (
+        await session.execute(
+            select(EntityPairBlock.low_entity_id, EntityPairBlock.high_entity_id).where(
+                EntityPairBlock.kind == PairBlockKind.NOT_ALIAS
+            )
+        )
+    ).all()
+    return frozenset(frozenset((low, high)) for low, high in rows)
 
 
 async def load_inputs(session: AsyncSession) -> AliasInputs:
@@ -70,6 +92,7 @@ async def load_inputs(session: AsyncSession) -> AliasInputs:
         doc_counts=frequency,
         texts=texts,
         existing=existing,
+        blocked=await blocked_alias_pairs(session),
     )
 
 
@@ -99,6 +122,7 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
                 EntityAlias.rule != AliasRule.MANUAL,
             )
         )
+    added = await _without_blocked(session, plan.added)
     values = [
         {
             "id": uuid.uuid4(),
@@ -107,8 +131,50 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
             "rule": link.rule,
             "evidence": dict(link.evidence),
         }
-        for link in plan.added
+        for link in added
     ]
     for start in range(0, len(values), _INSERT_CHUNK):
         await session.execute(pg_insert(EntityAlias).values(values[start : start + _INSERT_CHUNK]))
-    return len(plan.added) + len(plan.removed)
+    return len(added) + len(plan.removed)
+
+
+async def _without_blocked(
+    session: AsyncSession, links: tuple[AliasLink, ...]
+) -> list[AliasLink]:
+    """계획을 세운 뒤에 뗀 이름이 다시 붙지 않게, 쓰기 직전의 끊은 쌍으로 한 번 더 거른다.
+
+    신고와 같은 잠금(이름 행, id 순)을 먼저 쥔다 — 읽은 뒤 커밋까지 신고는 기다린다.
+    """
+    if not links:
+        return []
+    ids = {i for link in links for i in (link.alias_id, link.canonical_id)}
+    await session.execute(
+        select(Entity.id)
+        .where(Entity.id.in_(list(ids)))
+        .order_by(Entity.id)
+        .with_for_update(key_share=True)
+    )
+    blocked = await blocked_alias_pairs(session)
+    if not blocked:
+        return list(links)
+
+    members: dict[uuid.UUID, set[uuid.UUID]] = {
+        link.canonical_id: {link.canonical_id} for link in links
+    }
+    for alias_id, canonical_id in (
+        await session.execute(
+            select(EntityAlias.alias_entity_id, EntityAlias.canonical_entity_id).where(
+                EntityAlias.canonical_entity_id.in_(list(members))
+            )
+        )
+    ).all():
+        members[canonical_id].add(alias_id)
+
+    kept: list[AliasLink] = []
+    for link in links:
+        group = members[link.canonical_id]
+        if any(frozenset((link.alias_id, other)) in blocked for other in group):
+            continue
+        group.add(link.alias_id)
+        kept.append(link)
+    return kept

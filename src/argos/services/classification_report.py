@@ -23,7 +23,7 @@ from sqlalchemy.orm import aliased
 
 from argos.models.classification_report import ClassificationReport, ReportKind
 from argos.models.entity import Entity
-from argos.models.entity_alias import EntityAlias
+from argos.models.entity_alias import AliasRule, EntityAlias
 from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
 from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
@@ -416,12 +416,168 @@ async def _restore_not_technology(session: AsyncSession, report: ClassificationR
     await _restore_assignment(session, report.entity_id, report.before.get("assignment"))
 
 
+async def report_wrongly_merged(
+    session: AsyncSession, entity_id: uuid.UUID, alias_id: uuid.UUID | None
+) -> uuid.UUID:
+    """"다른 기술이 하나로 합쳐졌어요" — 붙은 이름 하나를 떼어낸다. 커밋한다.
+
+    붙은 이름이 없으면 ``alias_id=None``으로 기록만 한다. 떼어낸 이름의 설명·배정은
+    지워 다음 밤 처리가 새 이름처럼 다루게 한다.
+    """
+    ids = [entity_id] if alias_id is None else [entity_id, alias_id]
+    entities = await _lock_entities(session, ids)
+    entity = entities.get(entity_id)
+    is_alias = await session.scalar(
+        select(EntityAlias.alias_entity_id).where(EntityAlias.alias_entity_id == entity_id)
+    )
+    verdict = await session.scalar(
+        select(TechnologyProfile.verdict).where(TechnologyProfile.entity_id == entity_id)
+    )
+    if entity is None or is_alias is not None or verdict != TechVerdict.TECHNOLOGY:
+        raise ReportError("이 기술은 신고할 수 없어요.")
+
+    before: dict[str, Any] = {}
+    after: dict[str, Any] = {}
+    if alias_id is None:
+        attached = await session.scalar(
+            select(EntityAlias.alias_entity_id)
+            .where(EntityAlias.canonical_entity_id == entity_id)
+            .limit(1)
+        )
+        if attached is not None:
+            raise ReportError("뗄 이름을 골라 주세요.")
+        existing = await session.scalar(
+            select(ClassificationReport.id)
+            .where(
+                ClassificationReport.entity_id == entity_id,
+                ClassificationReport.kind == ReportKind.WRONGLY_MERGED,
+                ClassificationReport.other_name.is_(None),
+                ClassificationReport.reverted_at.is_(None),
+            )
+            .limit(1)
+        )
+        if existing is not None:
+            await session.commit()  # 잠금을 푼다
+            return existing
+    else:
+        link = (
+            await session.execute(
+                select(EntityAlias.rule, EntityAlias.evidence)
+                .where(
+                    EntityAlias.alias_entity_id == alias_id,
+                    EntityAlias.canonical_entity_id == entity_id,
+                )
+                .with_for_update()
+            )
+        ).one_or_none()
+        if link is None:
+            raise ReportError("뗄 수 없는 이름이에요.")
+        before = {
+            "alias": {
+                "canonical_id": str(entity_id),
+                "rule": link.rule.value,
+                "evidence": link.evidence,
+            },
+            "profile": await _snapshot_profile(session, alias_id),
+            "assignment": await _snapshot_assignment(session, alias_id),
+        }
+        after = {"detached": True}
+        await session.execute(
+            delete(EntityAlias).where(EntityAlias.alias_entity_id == alias_id)
+        )
+        low, high = sorted((entity_id, alias_id))
+        await session.execute(
+            pg_insert(EntityPairBlock)
+            .values(
+                id=uuid.uuid4(),
+                kind=PairBlockKind.NOT_ALIAS,
+                low_entity_id=low,
+                high_entity_id=high,
+            )
+            .on_conflict_do_nothing()
+        )
+        await _restore_profile(session, alias_id, None)
+        await _restore_assignment(session, alias_id, None)
+
+    report_id = uuid.uuid4()
+    session.add(
+        ClassificationReport(
+            id=report_id,
+            kind=ReportKind.WRONGLY_MERGED,
+            entity_id=entity_id,
+            other_entity_id=alias_id,
+            target_name=entity.name,
+            other_name=None if alias_id is None else entities[alias_id].name,
+            before=before,
+            after=after,
+            reported_at=func.clock_timestamp(),
+        )
+    )
+    await session.commit()
+    return report_id
+
+
+async def _restore_wrongly_merged(session: AsyncSession, report: ClassificationReport) -> None:
+    link = report.before.get("alias")
+    if link is None:  # 기록만 한 신고
+        return
+    canonical_id, alias_id = report.entity_id, report.other_entity_id
+    if canonical_id is None or alias_id is None:
+        raise ReportError("이 기술이 더 이상 없어 되돌릴 수 없어요.")
+    changed = await session.scalar(
+        select(EntityAlias.alias_entity_id)
+        .where(
+            or_(
+                EntityAlias.alias_entity_id.in_([canonical_id, alias_id]),
+                EntityAlias.canonical_entity_id == alias_id,
+            )
+        )
+        .limit(1)
+    )
+    if changed is not None:
+        raise ReportError("그 사이 이름 묶음이 바뀌어 되돌릴 수 없어요.")
+    # 떼어낸 이름에 그 뒤 들어온 신고(분류·기술 아님)는 덮지 않는다.
+    newer = await session.scalar(
+        select(ClassificationReport.id)
+        .where(
+            ClassificationReport.entity_id == alias_id,
+            ClassificationReport.kind.in_(_ASSIGNMENT_KINDS),
+            ClassificationReport.reverted_at.is_(None),
+            ClassificationReport.reported_at > report.reported_at,
+        )
+        .limit(1)
+    )
+    if newer is not None:
+        raise ReportError("그 뒤에 다시 신고해서 되돌릴 수 없어요.")
+
+    low, high = sorted((canonical_id, alias_id))
+    await session.execute(
+        delete(EntityPairBlock).where(
+            EntityPairBlock.kind == PairBlockKind.NOT_ALIAS,
+            EntityPairBlock.low_entity_id == low,
+            EntityPairBlock.high_entity_id == high,
+        )
+    )
+    await session.execute(
+        pg_insert(EntityAlias).values(
+            id=uuid.uuid4(),
+            alias_entity_id=alias_id,
+            canonical_entity_id=canonical_id,
+            rule=AliasRule(link["rule"]),
+            evidence=link["evidence"],
+        )
+    )
+    await _restore_profile(session, alias_id, report.before.get("profile"))
+    await _restore_assignment(session, alias_id, report.before.get("assignment"))
+
+
 Restorer = Callable[[AsyncSession, ClassificationReport], Awaitable[None]]
 
 _RESTORERS: dict[ReportKind, Restorer] = {
     ReportKind.WRONG_BRANCH: _restore_wrong_branch,
     ReportKind.NOT_SIMILAR: _restore_not_similar,
     ReportKind.NOT_TECHNOLOGY: _restore_not_technology,
+    ReportKind.WRONGLY_MERGED: _restore_wrongly_merged,
 }
 
 # 배정을 함께 바꾸는 종류들 — 되돌리기 순서를 서로 따진다.

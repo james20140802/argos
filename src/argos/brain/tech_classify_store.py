@@ -22,6 +22,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from argos.brain.alias_store import blocked_alias_pairs
 from argos.brain.entity_aliases import find_roots, lowercase_ratios, trusted_vendors
 from argos.brain.entity_frequency import common_names
 from argos.brain.entity_names import canonical_name
@@ -100,6 +101,7 @@ class NameRow:
     profile: ExistingProfile | None = None
     assignment_source: AssignmentSource | None = None
     pinned: bool = False  # 사람이 "기술 아님"으로 고정 (ARG-348)
+    detached: bool = False  # 사람이 떼어냈고 아직 설명이 없는 이름 (ARG-349)
 
 
 def needs_refine(row: NameRow, cfg: TaxonomyConfig) -> bool:
@@ -117,16 +119,18 @@ def select_targets(
     all_names: bool = False,
     limit: int | None = None,
 ) -> list[tuple[NameRow, bool]]:
-    """(대상, 설명 필요 여부) 목록. 문서 많은 순. 순수 함수.
+    """(대상, 설명 필요 여부) 목록. 떼어낸 이름 먼저, 그다음 문서 많은 순. 순수 함수.
 
     - 문서 수 < ``min_documents``, ``Manual`` 배정, 고정된 이름(``pinned``)은 대상이 아니다.
+      단 떼어낸 이름(``detached``)은 문서가 하나라도 있으면 문턱을 보지 않는다.
     - 하루 배치: 새 이름(설명 없음), 문서가 늘어 다시 설명할 이름, 설명은 있는데
       배정 행이 없는 기술(갈래가 지워진 경우)만.
     - ``all_names``(소급): 위 조건 없이 전부 다시 배정한다(설명은 필요할 때만).
     """
     out: list[tuple[NameRow, bool]] = []
     for row in rows:
-        if row.pinned or row.doc_count < cfg.min_documents:
+        threshold = 1 if row.detached else cfg.min_documents
+        if row.pinned or row.doc_count < threshold:
             continue
         if row.assignment_source == AssignmentSource.MANUAL:
             continue
@@ -142,7 +146,7 @@ def select_targets(
             and row.assignment_source is None
         ):
             out.append((row, False))
-    out.sort(key=lambda rd: (-rd[0].doc_count, rd[0].key))
+    out.sort(key=lambda rd: (not rd[0].detached, -rd[0].doc_count, rd[0].key))
     return out if limit is None else out[:limit]
 
 
@@ -182,6 +186,7 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
         ).all()
     }
     pinned = await pinned_entity_ids(session)
+    cut = {eid for pair in await blocked_alias_pairs(session) for eid in pair}
     out: list[NameRow] = []
     for eid, docs in docs_of.items():
         if eid not in entities:
@@ -197,6 +202,7 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
                 profile=_existing(p) if p is not None else None,
                 assignment_source=sources.get(eid),
                 pinned=eid in pinned,
+                detached=p is None and eid in cut,
             )
         )
     return out
@@ -436,6 +442,8 @@ def prefer_full_name(display: str, others: Sequence[str], texts: Sequence[str]) 
 async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
     """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다.
 
+    계획을 세운 뒤 별칭이 된 이름(떼기를 되돌린 경우 등)은 건너뛴다(ARG-349).
+
     "기술 아님"으로 고정된 이름은 프로필·배정 모두 건드리지 않는다(ARG-348).
     """
     if plan.is_empty:
@@ -456,12 +464,12 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
         .order_by(Entity.id)
         .with_for_update(key_share=True)
     )
-    pinned = await pinned_entity_ids(session)
+    skip = await pinned_entity_ids(session) | set(await _alias_map(session))
     plan = replace(
         plan,
-        profiles=tuple(p for p in plan.profiles if p.entity_id not in pinned),
-        assignments=tuple(a for a in plan.assignments if a.entity_id not in pinned),
-        unassign=tuple(u for u in plan.unassign if u[0] not in pinned),
+        profiles=tuple(p for p in plan.profiles if p.entity_id not in skip),
+        assignments=tuple(a for a in plan.assignments if a.entity_id not in skip),
+        unassign=tuple(u for u in plan.unassign if u[0] not in skip),
     )
     now = func.now()
     for p in plan.profiles:

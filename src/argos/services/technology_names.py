@@ -21,6 +21,7 @@ from typing import Iterable, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from argos.brain.alias_store import blocked_alias_pairs
 from argos.brain.entity_names import canonical_name
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
@@ -75,19 +76,24 @@ def pick_display_names(
     members: Sequence[tuple[str, str]],
     canonical_key: str,
     texts: Iterable[str],
+    excluded_keys: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[str, ...]]:
     """(표시 이름, 다른 이름들). ``members``는 (정규형 키, 저장된 표기) 쌍이다.
 
     본문에서 대소문자를 구분해 센 표기 중 가장 많은 것이 표시 이름이다(동률이면
     표기 문자열 순). 본문에서 하나도 못 찾으면 대표 이름의 저장된 표기를 쓴다.
     다른 이름은 나머지 표기(많이 쓰인 순)와 묶음의 저장된 표기들이다.
+    ``excluded_keys``(떼어낸 이름의 키)로 접히는 표기는 세지 않는다 — 대표의 패턴이
+    잡아도 그렇다("node js"의 패턴은 "NodeJS"도 잡는다).
     """
     patterns = [surface_pattern(key) for key, _ in members]
     surfaces: Counter[str] = Counter()
     for text in texts:
         for pattern in patterns:
             for match in pattern.finditer(text):
-                surfaces[" ".join(match.group(0).split())] += 1
+                surface = " ".join(match.group(0).split())
+                if not excluded_keys or canonical_name(surface) not in excluded_keys:
+                    surfaces[surface] += 1
 
     stored = {key: name for key, name in members}
     if surfaces:
@@ -143,8 +149,27 @@ async def names_for(session: AsyncSession, name: str) -> TechnologyNames | None:
     ).all()
     texts = [f"{title or ''}\n{raw or ''}" for title, raw in text_rows]
 
+    # 이 묶음에서 사람이 떼어낸 이름들 (ARG-349).
+    mine = set(member_ids)
+    detached_ids = [
+        other
+        for pair in await blocked_alias_pairs(session)
+        if pair & mine
+        for other in pair - mine
+    ]
+    excluded: frozenset[str] = frozenset()
+    if detached_ids:
+        excluded = frozenset(
+            await session.scalars(
+                select(Entity.normalized_key).where(Entity.id.in_(detached_ids))
+            )
+        )
+
     display, others = pick_display_names(
-        [(m.normalized_key, m.name) for m in members], canonical.normalized_key, texts
+        [(m.normalized_key, m.name) for m in members],
+        canonical.normalized_key,
+        texts,
+        excluded,
     )
     return TechnologyNames(
         display=display,

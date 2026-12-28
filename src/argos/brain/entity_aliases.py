@@ -92,11 +92,17 @@ def spacing_edges(keys: Iterable[str]) -> list[AliasEdge]:
 def build_alias_groups(
     edges: Sequence[AliasEdge],
     doc_counts: Mapping[str, int],
+    blocked: frozenset[frozenset[str]] = frozenset(),
+    current: Mapping[str, str] | None = None,
 ) -> list[AliasGroup]:
     """간선을 union-find로 묶고 묶음마다 대표 이름 하나를 정한다. 결정적이다.
 
     서명이 다른 간선은 받지 않는다 — 어떤 규칙에서 와도 버전이 다르면 합치지 않는다.
     대표는 문서 수가 가장 많은 이름이고, 동률이면 짧은 키, 그다음 사전순이다.
+
+    ``blocked``(사람이 끊은 쌍)는 한 묶음에 들어가지 않는다 — 제3의 이름을 거쳐서도.
+    그런 묶음을 만들 간선은 건너뛴다. 이때 ``current``(별칭 -> 지금 대표)로 지금 같은
+    대표를 가진 이름끼리 먼저 잇는다: 제3의 이름이 원래 기술을 떠나지 않게.
     """
     parent: dict[str, str] = {}
 
@@ -107,14 +113,31 @@ def build_alias_groups(
             x = parent[x]
         return x
 
+    ordered = [
+        edge
+        for edge in sorted(edges, key=lambda e: (e.a, e.b, e.rule.value))
+        if version_signature(edge.a) == version_signature(edge.b)
+    ]
+    if blocked:
+        now = current or {}
+        # 안정 정렬 — 같은 순위 안에서는 위의 결정적 순서가 남는다.
+        ordered.sort(key=lambda e: now.get(e.a, e.a) != now.get(e.b, e.b))
+
+    joined: dict[str, set[str]] = {}
     accepted: list[AliasEdge] = []
-    for edge in sorted(edges, key=lambda e: (e.a, e.b, e.rule.value)):
-        if version_signature(edge.a) != version_signature(edge.b):
-            continue
-        accepted.append(edge)
+    for edge in ordered:
         root_a, root_b = find(edge.a), find(edge.b)
         if root_a != root_b:
-            parent[max(root_a, root_b)] = min(root_a, root_b)
+            side_a = joined.get(root_a, {root_a})
+            side_b = joined.get(root_b, {root_b})
+            if any(pair & side_a and pair & side_b for pair in blocked):
+                continue
+            keep = min(root_a, root_b)
+            parent[max(root_a, root_b)] = keep
+            joined[keep] = side_a | side_b
+        accepted.append(edge)
+    # 근거(``touching``)의 순서는 처리 순서와 무관하게 늘 같다.
+    accepted.sort(key=lambda e: (e.a, e.b, e.rule.value))
 
     members: dict[str, set[str]] = {}
     for key in list(parent):
@@ -410,6 +433,8 @@ class AliasInputs:
     # 문서 본문(title + raw_content). 소문자 비율 계산에만 쓴다.
     texts: Sequence[str]
     existing: Sequence[ExistingAlias]
+    # 사람이 "같은 기술이 아니다"로 끊은 쌍(``NotAlias``, ARG-349).
+    blocked: frozenset[frozenset[uuid.UUID]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -470,9 +495,22 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         vendors=vendors,
     )
     decision = decide_vendor_prefix(vendor_candidates(keys, vendors), stats, cfg)
+    # 지워진 이름이 든 쌍은 뜻이 없다.
+    blocked = frozenset(
+        frozenset(entity_by_id[i].key for i in pair)
+        for pair in inputs.blocked
+        if pair <= entity_by_id.keys()
+    )
+    current = {
+        entity_by_id[row.alias_id].key: entity_by_id[row.canonical_id].key
+        for row in inputs.existing
+        if row.alias_id in entity_by_id and row.canonical_id in entity_by_id
+    }
     groups = build_alias_groups(
         [*spacing_edges(keys), *decision.edges],
         inputs.doc_counts,
+        blocked,
+        current,
     )
 
     desired: dict[uuid.UUID, AliasLink] = {}

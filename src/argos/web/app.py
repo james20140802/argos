@@ -208,6 +208,17 @@ async def report_not_technology(session, entity_id: uuid.UUID) -> uuid.UUID:
     return await _real_report_not_technology(session, entity_id)
 
 
+async def report_wrongly_merged(
+    session, entity_id: uuid.UUID, alias_id: Optional[uuid.UUID]
+) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-349)."""
+    from argos.services.classification_report import (
+        report_wrongly_merged as _real_report_wrongly_merged,
+    )
+
+    return await _real_report_wrongly_merged(session, entity_id, alias_id)
+
+
 async def undo_report(session, report_id: uuid.UUID):
     """Lazy shim — delegates to argos.services.classification_report.undo_report."""
     from argos.services.classification_report import undo_report as _real_undo_report
@@ -1169,6 +1180,53 @@ def build_web_app(
         return _trigger_only(
             "report:leave",
             {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
+    @app.get("/tech/{entity_id}/report/merged", response_class=HTMLResponse)
+    async def report_merged_picker(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """뗄 이름 선택지 (ARG-349). 읽기만 한다."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            tech = await fetch_tech_page(session, canonical_id)
+            if tech is None:
+                raise _report_error("이 기술은 신고할 수 없어요.")
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return request.app.state.templates.TemplateResponse(
+            request, "_report_alias_picker.html", {"tech": tech}
+        )
+
+    @app.post("/tech/{entity_id}/report/merged", response_class=HTMLResponse)
+    async def report_merged(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"다른 기술이 하나로 합쳐졌어요" (ARG-349). ``alias_id`` 없으면 기록만."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            raw = request.query_params.get("alias_id")
+            try:
+                alias_id = None if raw is None else uuid.UUID(raw)
+            except ValueError:
+                raise _report_error("뗄 수 없는 이름이에요.") from None
+            report_id = await report_wrongly_merged(session, canonical_id, alias_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        message = (
+            "기록했어요"
+            if alias_id is None
+            else "반영했어요. 페이지는 다음 밤 처리 뒤에 생깁니다"
+        )
+        return await _redrawn_tech_page(
+            request,
+            session,
+            canonical_id,
+            {"message": message, "undo_url": f"/reports/{report_id}/undo"},
         )
 
     @app.post("/reports/{report_id}/undo", response_class=HTMLResponse)
