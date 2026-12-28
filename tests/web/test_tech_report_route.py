@@ -1,8 +1,10 @@
 """ARG-346: 기술 페이지 "분류가 틀렸어요" 라우트·템플릿. DB 없음."""
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -40,6 +42,7 @@ class _World:
         self.neighbor_id = uuid.uuid4()
         self.blocked: list = []
         self.report_entity_id = self.entity_id
+        self.aliases: dict = {}  # 저장된 id -> 그 사이 바뀐 대표 id
         self.undone: list = []
         self.fail: Exception | None = None
         self.page_fail = False
@@ -62,6 +65,10 @@ def _client(monkeypatch, world: _World) -> TestClient:
     app.dependency_overrides[_get_session] = _fake_session
 
     async def _resolve(session, entity_id):
+        if entity_id in world.aliases:
+            return world.aliases[entity_id]
+        if entity_id in world.aliases.values():
+            return entity_id
         if entity_id == world.entity_id or entity_id.int == 1:  # int 1 = 별칭 주소
             return world.entity_id
         if entity_id == world.neighbor_id:
@@ -386,3 +393,24 @@ def test_undo_redraws_the_page_the_reader_is_on(monkeypatch, on_other):
     headers = {"HX-Current-URL": f"http://testserver/tech/{shown}?similar=0"}
     body = _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo", headers=headers).text
     assert f'data-entity-id="{shown}"' in body and "되돌렸어요" in body
+
+
+@pytest.mark.parametrize("url_is_stale", [True, False])
+def test_undo_finds_the_readers_page_after_stored_name_became_alias(monkeypatch, url_is_stale):
+    w = _World()
+    old, new = w.neighbor_id, uuid.uuid4()
+    w.aliases = {old: new}
+    shown = old if url_is_stale else new
+    headers = {"HX-Current-URL": f"http://testserver/tech/{shown}"}
+    body = _client(monkeypatch, w).post(f"/reports/{w.report_id}/undo", headers=headers).text
+    assert f'data-entity-id="{new}"' in body and "되돌렸어요" in body
+
+
+def test_report_line_is_scrolled_into_view_clear_of_chrome():
+    """아래쪽 버튼을 눌러도 확인·오류 한 줄이 보인다(상단 바·하단 탭 바에 안 가리게)."""
+    static = Path(__file__).parents[2] / "src/argos/web/static"
+    js = (static / "js/report-menu.js").read_text()
+    assert 'scrollIntoView({ block: "nearest" })' in js
+    assert js.count("reveal(") == 4  # 정의 + 확인 · 서버 오류 · 전송 실패
+    css = (static / "css/argos.css").read_text()
+    assert re.search(r"\.report-flash__line \{ scroll-margin: [^}]*safe-area-inset-top", css)

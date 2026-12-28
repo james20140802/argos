@@ -1153,11 +1153,18 @@ def build_web_app(
         except Exception as exc:
             return await _report_failed(request, session, exc)
         # 쌍 신고는 반대쪽 페이지에서도 되돌릴 수 있다 — 보고 있는 쪽을 다시 그린다.
-        entity_id = report.entity_id
+        entity_id, other_id = report.entity_id, report.other_entity_id
         current_path = urlsplit(request.headers.get("hx-current-url", "")).path
-        other_id = report.other_entity_id
-        if other_id is not None and current_path == f"/tech/{other_id}":
-            entity_id = other_id
+        if other_id is not None and current_path.startswith("/tech/"):
+            try:
+                # 양쪽 다 지금의 대표로 접어 비교한다(저장한 id가 그 사이 별칭이 됐을 수 있다).
+                page_id = uuid.UUID(current_path.removeprefix("/tech/"))
+                shown = await resolve_canonical_id(session, page_id)
+                if shown == await resolve_canonical_id(session, other_id):
+                    entity_id = other_id
+            except Exception:
+                _log.exception("failed to match %s to report %s", current_path, parsed_id)
+                await _rollback_quietly(session, "report page match")
         return await _redrawn_tech_page(request, session, entity_id, {"message": "되돌렸어요"})
 
     @app.get("/branch/{branch_id}", response_class=HTMLResponse)

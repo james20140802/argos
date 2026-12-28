@@ -26,6 +26,12 @@
     if (toggle) toggle.focus();
   });
 
+  // 목록 아래쪽 버튼을 누르면 위의 한 줄이 화면 밖일 수 있다. 안 보일 때만 옮기고(부드러운
+  // 스크롤 없음), 상단 바·하단 탭 바 여백은 CSS scroll-margin이 맡는다.
+  function reveal(line) {
+    if (line) line.scrollIntoView({ block: "nearest" });
+  }
+
   // 신고 요청을 내는 요소는 모두 data-report-action을 단다 — 새 항목도 그것만 달면 된다.
 
   // 서버가 보낸 한 줄이 열린 메뉴에 가리지 않게 닫는다. 저장은 됐는데 확인만 온 경우
@@ -33,7 +39,10 @@
   document.addEventListener("htmx:afterSwap", function (event) {
     var target = event.detail && event.detail.target;
     if (!target) return;
-    if (target.id === "report-error") closeMenus(null);
+    if (target.id === "report-error") {
+      closeMenus(null);
+      reveal(document.querySelector("#report-error p"));
+    }
     if (target.id === "report-confirm") {
       closeMenus(null);
       var error = document.getElementById("report-error");
@@ -50,6 +59,7 @@
     if (!target || (target.id !== "tech-page" && target.id !== "report-confirm")) return;
     var line = document.querySelector("#report-confirm p");
     if (line) line.focus({ preventScroll: true });
+    reveal(line);
   });
 
   function fail(event) {
@@ -64,6 +74,7 @@
     slot.textContent = "";
     slot.appendChild(line);
     closeMenus(null);
+    reveal(line);
   }
   document.addEventListener("htmx:responseError", fail);
   document.addEventListener("htmx:sendError", fail);
