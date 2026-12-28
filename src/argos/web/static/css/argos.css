@@ -1567,6 +1567,8 @@ code { font: 500 0.92em/1 var(--font-mono); }
 /* 신고: 더보기 메뉴 · 갈래 목록 · 확인 한 줄 (ARG-346) */
 .detail-head--menu { position: relative; }
 .detail-head--menu .tech-name { padding-right: 48px; }
+/* 사건 상세(ARG-350): 첫 줄이 태그 줄이라 버튼 높이만큼 비워 제목과 겹치지 않게 한다. */
+.detail-head--menu .detail-meta { min-height: 40px; padding-right: 48px; }
 .more-menu { position: absolute; top: 0; right: 0; }
 .more-menu__toggle { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 999px; background: var(--fill); color: var(--ink); cursor: pointer; list-style: none; }
 .more-menu__toggle::-webkit-details-marker { display: none; }

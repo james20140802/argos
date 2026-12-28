@@ -1,0 +1,7 @@
+{# 사건 상세 더보기 메뉴 (ARG-350). 모양은 기술 페이지(_report_menu.html)와 같다. #}
+<details class="more-menu">
+  <summary class="more-menu__toggle" aria-label="더보기"><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></summary>
+  <div class="more-menu__panel">
+    <button type="button" class="more-menu__item" data-report-action hx-post="/event/{{ event.id }}/report/mixed" hx-target="#report-confirm" hx-swap="innerHTML" hx-sync="closest .more-menu:drop" hx-disabled-elt="this">이 사건에 다른 소식이 섞였어요</button>
+  </div>
+</details>

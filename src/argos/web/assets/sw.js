@@ -62,6 +62,7 @@
  * v27: ARG-346 report menu on the tech page (argos.css + new report-menu.js).
  *     Bumped so v26 clients pick up the menu styles and precache its script.
  *     ARG-348 changes the same two assets (leaving a removed tech page).
+ *     ARG-350 changes them too (event page report menu; app flash on history save).
  */
 const CACHE_VERSION = 'argos-v27';
 // Navigations we treat as the cacheable app shell. Everything else (e.g.

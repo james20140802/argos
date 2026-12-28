@@ -27,7 +27,8 @@
   </div>
   {% endif %}
 
-  <header class="detail-head">
+  <header class="detail-head detail-head--menu">
+    {% include "_event_report_menu.html" %}
     <div class="detail-meta">
       {% if event.category %}
       <span class="tag {{ 'main' if event.category.value == 'Mainstream' else 'alpha' }}">{{ event.category.value }}</span>
@@ -37,6 +38,12 @@
     </div>
     <h1 class="detail-title">{{ event.title }}</h1>
   </header>
+
+  {# 신고 확인·오류 자리 (ARG-350). 기술 페이지와 같은 id — report-menu.js가 함께 쓴다. #}
+  <div id="report-flash" class="report-flash" aria-live="polite">
+    <div id="report-confirm"></div>
+    <div id="report-error"></div>
+  </div>
 
   {% if item %}
   {% include "_detail_actions.html" %}

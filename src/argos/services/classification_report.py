@@ -3,8 +3,8 @@
 신고 한 번 = 현재 상태를 바꾸는 쓰기 + ``classification_reports`` 한 행이고, 둘은 한
 트랜잭션이다. 기록은 지우지 않으며 되돌리면 ``reverted_at``만 채운다. 뒤 신고 종류
 (ARG-347~350)는 신고 함수를 더하고 ``_RESTORERS``에 복원 함수를 등록한다. 웹의
-되돌리기 응답은 지금 기술 페이지만 다시 그리므로, 다른 화면이 필요한 종류는 그 이슈가
-다시 그리기를 함께 더해야 한다.
+되돌리기 응답은 기본이 기술 페이지 다시 그리기라, 다른 화면에서 되돌리는 종류는 라우트에
+응답을 따로 둔다.
 
 갈래 확정본(``role_branches``)은 읽기만 한다. 배정 행은 ORM 객체로 읽지 않는다 — 웹
 요청이 같은 세션으로 곧바로 페이지를 다시 그리므로, identity map에 옛 값이 남으면
@@ -28,11 +28,13 @@ from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
 from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.role_branch import RoleBranch
+from argos.models.tech_event import TechEvent
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
+from argos.services.event_resolution import resolve_event
 
 # role_assignments.unclassified_reason (String(40)) — 사람이 "해당 없음"을 골랐다.
 REPORTED_NONE = "ReportedNone"
-# technology_profiles.not_tech_reason (String(40)) — 사람이 "기술 아님"을 눌렀다.
+# technology_profiles.not_tech_reason (String(20)) — 사람이 "기술 아님"을 눌렀다.
 REPORTED_NOT_TECH = "Reported"
 
 # 되돌릴 수 있는 프로필 칸 전부(id·entity_id·생성 시각 제외).
@@ -571,6 +573,52 @@ async def _restore_wrongly_merged(session: AsyncSession, report: ClassificationR
     await _restore_assignment(session, alias_id, report.before.get("assignment"))
 
 
+async def report_mixed_event(session: AsyncSession, event_id: uuid.UUID) -> uuid.UUID:
+    """"이 사건에 다른 소식이 섞였어요" — 기록만 한다(사건은 그대로). 커밋한다.
+
+    합쳐진 사건은 살아남은 사건에 남긴다. 그 사건의 유효한 신고가 있으면 그 id를 돌려준다.
+    """
+    survivor = await resolve_event(session, event_id)
+    row = (
+        await session.execute(select(TechEvent.title).where(TechEvent.id == survivor))
+    ).one_or_none()
+    if row is None:
+        raise ReportError("이 사건을 찾을 수 없어요.")
+
+    insert = (
+        pg_insert(ClassificationReport)
+        .values(
+            id=uuid.uuid4(),
+            kind=ReportKind.MIXED_EVENT,
+            event_id=survivor,
+            target_name=(row.title or "").strip() or "제목 없음",
+            before={},
+            after={},
+            reported_at=func.clock_timestamp(),
+        )
+        # 유효한 신고는 사건당 하나(부분 UNIQUE) — 동시에 눌러도 오류가 나지 않는다.
+        .on_conflict_do_nothing()
+        .returning(ClassificationReport.id)
+    )
+    # 넣지 못했는데 조회 전에 그 신고가 되돌려졌으면 한 번 더 넣는다.
+    for _ in range(2):
+        report_id = await session.scalar(insert) or await session.scalar(
+            select(ClassificationReport.id).where(
+                ClassificationReport.event_id == survivor,
+                ClassificationReport.kind == ReportKind.MIXED_EVENT,
+                ClassificationReport.reverted_at.is_(None),
+            )
+        )
+        if report_id is not None:
+            await session.commit()
+            return report_id
+    raise ReportError("반영하지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+
+
+async def _restore_mixed_event(session: AsyncSession, report: ClassificationReport) -> None:
+    """바꾼 상태가 없다 — ``reverted_at``만 채운다."""
+
+
 Restorer = Callable[[AsyncSession, ClassificationReport], Awaitable[None]]
 
 _RESTORERS: dict[ReportKind, Restorer] = {
@@ -578,6 +626,7 @@ _RESTORERS: dict[ReportKind, Restorer] = {
     ReportKind.NOT_SIMILAR: _restore_not_similar,
     ReportKind.NOT_TECHNOLOGY: _restore_not_technology,
     ReportKind.WRONGLY_MERGED: _restore_wrongly_merged,
+    ReportKind.MIXED_EVENT: _restore_mixed_event,
 }
 
 # 배정을 함께 바꾸는 종류들 — 되돌리기 순서를 서로 따진다.

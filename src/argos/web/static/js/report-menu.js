@@ -218,5 +218,11 @@
     }
   });
 
+  // htmx의 뒤로 가기 사본에서 살아난 "되돌리기"는 눌리지 않는다(리스너가 없다).
+  document.addEventListener("htmx:beforeHistorySave", function () {
+    var slot = document.getElementById("app-flash");
+    if (slot) slot.textContent = "";
+  });
+
   showStoredFlash();
 })();

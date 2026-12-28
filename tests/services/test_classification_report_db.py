@@ -1243,3 +1243,159 @@ async def test_night_description_name_skips_detached_spelling() -> None:
             selected = [(r, True) for r in rows if r.entity_id == ns.tech]
             (target,) = await build_inputs(s, selected, cfg, all_rows=rows)
         assert target.display.casefold() == key
+
+
+# --- ARG-350: "이 사건에 다른 소식이 섞였어요" --------------------------------
+
+
+@asynccontextmanager
+async def _seeded_events(*, title: str | None = "zzarg350 사건"):
+    """사건 1 + 기사 연결 1, 그 사건에 흡수된 툼스톤 1."""
+    from sqlalchemy import delete
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from argos.models.classification_report import ClassificationReport
+    from argos.models.event_document import EventDocument
+    from argos.models.tech_event import TechEvent
+    from argos.models.tech_item import CategoryType, TechItem
+
+    engine = create_async_engine(_DB_URL, poolclass=NullPool)
+    Session = async_sessionmaker(bind=engine, expire_on_commit=False)
+    ns = type("NS", (), {})()
+    async with Session() as s:
+        event = TechEvent(title=title, summary="요약", occurred_at=ASSIGNED_AT)
+        item = TechItem(
+            title="zzarg350 doc",
+            source_url=f"https://e.example/zzarg350/{uuid.uuid4()}",
+            raw_content="x",
+            category=CategoryType.MAINSTREAM,
+        )
+        s.add_all([event, item])
+        await s.flush()
+        tomb = TechEvent(title="zzarg350 흡수", occurred_at=ASSIGNED_AT, merged_into_id=event.id)
+        s.add_all([tomb, EventDocument(event_id=event.id, tech_item_id=item.id)])
+        await s.commit()
+    ns.event, ns.tomb, ns.item = event.id, tomb.id, item.id
+    try:
+        yield Session, ns
+    finally:
+        async with Session() as s:
+            await s.execute(
+                delete(ClassificationReport).where(ClassificationReport.event_id == ns.event)
+            )
+            await s.execute(delete(TechEvent).where(TechEvent.id == ns.tomb))
+            await s.execute(delete(TechEvent).where(TechEvent.id == ns.event))
+            await s.execute(delete(TechItem).where(TechItem.id == ns.item))
+            await s.commit()
+        await engine.dispose()
+
+
+async def _event_reports(Session, event_id):
+    from sqlalchemy import select
+
+    from argos.models.classification_report import ClassificationReport
+
+    async with Session() as s:
+        return (
+            await s.scalars(
+                select(ClassificationReport)
+                .where(ClassificationReport.event_id == event_id)
+                .order_by(ClassificationReport.reported_at)
+            )
+        ).all()
+
+
+async def _report_mixed(Session, event_id):
+    from argos.services.classification_report import report_mixed_event
+
+    async with Session() as s:
+        return await report_mixed_event(s, event_id)
+
+
+async def _event_state(Session, event_id):
+    from sqlalchemy import select
+
+    from argos.models.event_document import EventDocument
+    from argos.models.tech_event import TechEvent
+
+    async with Session() as s:
+        e = await s.get(TechEvent, event_id)
+        docs = (
+            await s.scalars(
+                select(EventDocument.tech_item_id).where(EventDocument.event_id == event_id)
+            )
+        ).all()
+        return (e.title, e.summary, e.merged_into_id, e.updated_at, list(docs))
+
+
+async def test_mixed_event_records_once_and_leaves_event_unchanged():
+    from argos.models.classification_report import ReportKind
+
+    async with _seeded_events() as (Session, ns):
+        state = await _event_state(Session, ns.event)
+
+        first = await _report_mixed(Session, ns.event)
+        second = await _report_mixed(Session, ns.event)
+
+        assert first == second
+        [report] = await _event_reports(Session, ns.event)
+        assert report.id == first
+        assert report.kind == ReportKind.MIXED_EVENT
+        assert report.target_name == "zzarg350 사건"
+        assert (report.entity_id, report.other_entity_id, report.other_name) == (None, None, None)
+        assert (report.before, report.after, report.reverted_at) == ({}, {}, None)
+        assert await _event_state(Session, ns.event) == state
+
+
+async def test_mixed_event_without_title_is_named_so():
+    async with _seeded_events(title=None) as (Session, ns):
+        await _report_mixed(Session, ns.event)
+        [report] = await _event_reports(Session, ns.event)
+        assert report.target_name == "제목 없음"
+
+
+async def test_mixed_event_concurrent_reports_return_same_id():
+    import asyncio
+
+    async with _seeded_events() as (Session, ns):
+        ids = await asyncio.gather(*(_report_mixed(Session, ns.event) for _ in range(4)))
+
+        assert len(set(ids)) == 1
+        assert len(await _event_reports(Session, ns.event)) == 1
+
+
+async def test_mixed_event_on_tombstone_records_survivor():
+    async with _seeded_events() as (Session, ns):
+        first = await _report_mixed(Session, ns.tomb)
+
+        assert await _report_mixed(Session, ns.event) == first
+        [report] = await _event_reports(Session, ns.event)
+        assert report.target_name == "zzarg350 사건"
+        assert await _event_reports(Session, ns.tomb) == []
+
+
+async def test_mixed_event_unknown_event_is_refused():
+    from argos.services.classification_report import ReportError
+
+    async with _seeded_events() as (Session, _ns):
+        with pytest.raises(ReportError, match="이 사건을 찾을 수 없어요."):
+            await _report_mixed(Session, uuid.uuid4())
+
+
+async def test_mixed_event_undo_then_report_again_makes_new_row():
+    from argos.services.classification_report import undo_report
+
+    async with _seeded_events() as (Session, ns):
+        state = await _event_state(Session, ns.event)
+        first = await _report_mixed(Session, ns.event)
+        async with Session() as s:
+            await undo_report(s, first)
+
+        second = await _report_mixed(Session, ns.event)
+
+        assert second != first
+        old, new = await _event_reports(Session, ns.event)
+        assert old.id == first and old.reverted_at is not None
+        assert new.id == second and new.reverted_at is None
+        assert await _event_state(Session, ns.event) == state

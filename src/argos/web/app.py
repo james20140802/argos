@@ -219,6 +219,15 @@ async def report_wrongly_merged(
     return await _real_report_wrongly_merged(session, entity_id, alias_id)
 
 
+async def report_mixed_event(session, event_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-350)."""
+    from argos.services.classification_report import (
+        report_mixed_event as _real_report_mixed_event,
+    )
+
+    return await _real_report_mixed_event(session, event_id)
+
+
 async def undo_report(session, report_id: uuid.UUID):
     """Lazy shim — delegates to argos.services.classification_report.undo_report."""
     from argos.services.classification_report import undo_report as _real_undo_report
@@ -1229,6 +1238,29 @@ def build_web_app(
             {"message": message, "undo_url": f"/reports/{report_id}/undo"},
         )
 
+    @app.post("/event/{event_id}/report/mixed", response_class=HTMLResponse)
+    async def report_mixed(
+        request: Request,
+        event_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        try:
+            try:
+                parsed_id = uuid.UUID(event_id)
+            except ValueError:
+                raise _report_error("이 사건을 찾을 수 없어요.") from None
+            report_id = await report_mixed_event(session, parsed_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return _flash_only(
+            request,
+            {
+                "message": "기록했어요",
+                "undo_url": f"/reports/{report_id}/undo",
+                "undo_target": "#report-confirm",
+            },
+        )
+
     @app.post("/reports/{report_id}/undo", response_class=HTMLResponse)
     async def report_undo(
         request: Request,
@@ -1243,6 +1275,9 @@ def build_web_app(
             report = await undo_report(session, parsed_id)
         except Exception as exc:
             return await _report_failed(request, session, exc)
+        # 사건 신고는 다시 그릴 것이 없다 — 확인 자리의 한 줄만 바꾼다.
+        if getattr(report, "kind", None) == "MixedEvent":
+            return _flash_only(request, {"message": "되돌렸어요"})
         # "기술 아님"은 다른 화면에서 되돌린다 — 그 화면이 스스로 새로 읽는다.
         # (ReportKind는 str enum. 웹 import 그래프를 늘리지 않으려고 값으로 비교한다.)
         if getattr(report, "kind", None) == "NotTechnology":
