@@ -78,6 +78,29 @@ def test_parse_answer_rejects_unreadable(text):
     assert judge.parse_answer(text) is None
 
 
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("인수가 승\x00인됐다.", "인수가 승인됐다."),
+        ("판결\ud800이 나왔다.", "판결이 나왔다."),
+        ("\x00 출시\x07\x1b\x7f\x9f됐다. \udfff", "출시됐다."),
+        ("회사만\n\t같다.\r\n끝", "회사만 같다. 끝"),
+        ("가족 \U0001F468\u200d\U0001F469 앱이 나왔다 \U0001F680", None),
+        ("\x00" * 500 + "뒤의 글", "뒤의 글"),
+    ],
+    ids=["nul", "surrogate", "controls", "whitespace", "emoji", "cleaned-before-clip"],
+)
+def test_parse_answer_drops_unstorable_characters(reason, expected):
+    answer = json.dumps({"verdict": "SEQUEL", "reason": reason})  # 이스케이프된 채로 온다
+
+    assert judge.parse_answer(answer) == (FOLLOWS, expected or reason)
+
+
+@pytest.mark.parametrize("reason", ["\x00", "\x00\ud800\x07 \n", "\udfff."])
+def test_parse_answer_rejects_reason_with_nothing_storable(reason):
+    assert judge.parse_answer(json.dumps({"verdict": "SEQUEL", "reason": reason})) is None
+
+
 def test_parse_answer_clips_long_reason():
     assert len(judge.parse_answer(_answer("SEQUEL", "가" * 900))[1]) == 500
 

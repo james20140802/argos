@@ -264,6 +264,21 @@ async def test_judge_relations_end_to_end_saves_and_leaves_events_and_documents_
     assert await _events(session_factory, ids) == events
 
 
+async def test_unstorable_characters_in_reason_do_not_stop_the_run(session_factory):
+    ids = await _seed(session_factory)
+
+    class _Dirty(_Client):
+        async def query(self, model_role, prompt, **kwargs):
+            self.queries += 1
+            return '{"verdict": "SEQUEL", "reason": "이어\\u0000진 전개\\ud800다."}'
+
+    report = await _judge(session_factory, _Dirty())
+
+    assert report.failure is None
+    (row,) = await _rows(session_factory, ids)
+    assert row.reasoning == "이어진 전개다."
+
+
 async def test_load_verdict_keys_returns_direction_and_key(session_factory):
     first, second, third = await _seed(session_factory, 3)
     assert await _save(session_factory, first, second)

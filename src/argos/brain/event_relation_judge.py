@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 
@@ -84,6 +85,18 @@ def build_prompt(
     return prompt + language_directive(language)
 
 
+def _storable(text: str) -> str:
+    """제어 문자(NUL 등)와 짝 없는 서로게이트를 뺀다 — DB에 저장할 수 없으면 실행이 멈춘다.
+
+    줄바꿈·탭 같은 공백 문자는 남겨 ``_squash``가 빈칸으로 접게 한다.
+    """
+    return "".join(
+        char
+        for char in text
+        if char.isspace() or unicodedata.category(char) not in ("Cc", "Cs")
+    )
+
+
 _WORDS = {"SEQUEL": RelationVerdict.FOLLOWS, "UNRELATED": RelationVerdict.NOT_FOLLOWS}
 
 
@@ -117,7 +130,7 @@ def parse_answer(text: str) -> tuple[RelationVerdict, str] | None:
     if not isinstance(word, str) or not isinstance(reason, str):
         return None
     verdict = _WORDS.get(word.strip().upper())
-    reason = _squash(reason)[:REASON_CHARS]
+    reason = _squash(_storable(reason))[:REASON_CHARS]
     if verdict is None or not any(char.isalnum() for char in reason):
         return None
     return verdict, reason
