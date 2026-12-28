@@ -599,3 +599,18 @@ def test_alias_canonical_prefers_the_only_manually_assigned_member(held, canonic
     plan = ea.compute_alias_plan(inputs)
     assert {link.canonical_key for link in plan.added} == {canonical}
     assert {link.alias_key for link in plan.added} == set(keys) - {canonical}
+
+
+def test_alias_canonical_ignores_a_manual_row_on_a_name_that_is_now_an_alias():
+    from dataclasses import replace
+
+    keys = ["hug face", "hugface"]
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts={"hugface": 50},
+        texts=(),
+        existing=(ea.ExistingAlias(ids["hug face"], ids["hugface"], ea.AliasRule.SPACING),),
+    )
+    plan = ea.compute_alias_plan(replace(inputs, manual_assigned=frozenset({ids["hug face"]})))
+    assert not plan.changed

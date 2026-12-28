@@ -109,7 +109,8 @@ def build_alias_groups(
 
     서명이 다른 간선은 받지 않는다 — 어떤 규칙에서 와도 버전이 다르면 합치지 않는다.
     대표는 사람이 배정을 고친 이름(``manual``)이 묶음에 하나뿐이면 그 이름이다 —
-    고친 분류가 대표가 바뀌며 사라지지 않게. 없거나 둘 이상이면 문서 수가 가장 많은
+    고친 분류가 대표가 바뀌며 사라지지 않게. 지금 별칭인 이름의 ``Manual`` 배정은 세지
+    않는다(가려진 이름이 대표가 되면 그 기술의 페이지가 사라진다). 없거나 둘 이상이면 문서 수가 가장 많은
     이름이고, 동률이면 짧은 키, 그다음 사전순이다.
 
     ``blocked``(사람이 끊은 쌍)는 한 묶음에 들어가지 않는다 — 제3의 이름을 거쳐서도.
@@ -451,7 +452,8 @@ class AliasInputs:
     existing: Sequence[ExistingAlias]
     # 사람이 "같은 기술이 아니다"로 끊은 쌍(``NotAlias``, ARG-349).
     blocked: frozenset[frozenset[uuid.UUID]] = frozenset()
-    # 배정이 ``Manual``("해당 없음" 포함)인 이름 — 묶음의 대표로 우선한다(ARG-317).
+    # 배정이 ``Manual``("해당 없음" 포함)인 이름 — 지금 별칭이 아니면 묶음의 대표로
+    # 우선한다(ARG-317).
     manual_assigned: frozenset[uuid.UUID] = frozenset()
 
 
@@ -529,8 +531,11 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         inputs.doc_counts,
         blocked,
         current,
+        # 지금 별칭인 이름에 남은 ``Manual`` 배정(옛 대표 바뀜, 떼기 되돌리기)은 뺀다.
         frozenset(
-            entity_by_id[i].key for i in inputs.manual_assigned if i in entity_by_id
+            entity_by_id[i].key
+            for i in inputs.manual_assigned - {row.alias_id for row in inputs.existing}
+            if i in entity_by_id
         ),
     )
 

@@ -1490,3 +1490,39 @@ async def test_write_plan_made_before_a_branch_report_keeps_the_page() -> None:
             await s.commit()
         assert await _profile(Session, ns.tech) == profile
         assert await _row(Session, ns.tech) == row
+
+
+async def test_undone_detach_with_manual_assignment_does_not_take_over_the_canonical() -> None:
+    from sqlalchemy import update
+
+    from argos.brain import alias_store
+    from argos.models.entity import Entity
+    from argos.models.role_assignment import RoleAssignment
+
+    async with _seeded() as (Session, ns):
+        key, spaced = f"zzarg{ns.sfx}hug face", f"zzarg{ns.sfx}hugface"
+        async with Session() as s:
+            await s.execute(
+                update(Entity).where(Entity.id == ns.tech).values(name=key, normalized_key=key)
+            )
+            await s.execute(
+                update(Entity)
+                .where(Entity.id == ns.alias)
+                .values(name=spaced, normalized_key=spaced)
+            )
+            await s.commit()
+        await _prepare_alias(Session, ns)  # Spacing 별칭 + 프로필 + 배정
+        async with Session() as s:
+            await s.execute(
+                update(RoleAssignment)
+                .where(RoleAssignment.entity_id == ns.alias)
+                .values(source=AssignmentSource.MANUAL)
+            )
+            await s.commit()
+        await _undo(Session, await _merged(Session, ns.tech, ns.alias))
+        assert (await _row(Session, ns.alias))[1] == AssignmentSource.MANUAL
+        async with Session() as s:
+            plan = await alias_store.plan_aliases(s)
+        assert not [
+            link for link in (*plan.added, *plan.removed) if link.alias_id in ns.entity_ids
+        ]
