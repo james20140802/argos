@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from argos.brain import report_eval as ev
-from argos.brain.tech_classify import AssignmentWrite, AssignPlan, ProfileWrite
+from argos.brain.tech_classify import AssignFailure, AssignmentWrite, AssignPlan, ProfileWrite
 from argos.models.classification_report import ReportKind
 from argos.models.technology_profile import TechVerdict
 
@@ -105,7 +105,7 @@ def test_score_counts_branch_none_and_not_technology() -> None:
             ProfileWrite(entity_id=nt_hit, key="k", display="d", verdict=TechVerdict.NOT_TECHNOLOGY),
             ProfileWrite(entity_id=nt_miss, key="k", display="d", verdict=TechVerdict.TECHNOLOGY),
         ),
-        skipped=(("d", "assign"),),
+        failures=(AssignFailure("d", "d", "assign", "Timeout"),),
     )
     branch = [
         ev.Truth(hit, "hit", "l1"),

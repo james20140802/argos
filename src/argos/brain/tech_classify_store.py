@@ -14,11 +14,12 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,9 +31,12 @@ from argos.brain.taxonomy import Tree, iter_branches
 from argos.brain.taxonomy_draft import extract_sentences
 from argos.brain.tech_classify import (
     AssignPlan,
+    AssignmentWrite,
     ExistingProfile,
+    ProfileWrite,
     ScreenSignals,
     TargetInput,
+    UnclassifiedReason,
 )
 from argos.brain.tech_evidence import PatternEvidence, name_patterns
 from argos.config import AliasConfig, TaxonomyConfig, settings
@@ -119,13 +123,16 @@ def select_targets(
     all_names: bool = False,
     limit: int | None = None,
 ) -> list[tuple[NameRow, bool]]:
-    """(대상, 설명 필요 여부) 목록. 떼어낸 이름 먼저, 그다음 문서 많은 순. 순수 함수.
+    """(대상, 설명 필요 여부) 목록. 순수 함수.
 
     - 문서 수 < ``min_documents``, ``Manual`` 배정, 고정된 이름(``pinned``)은 대상이 아니다.
       단 떼어낸 이름(``detached``)은 문서가 하나라도 있으면 문턱을 보지 않는다.
     - 하루 배치: 새 이름(설명 없음), 문서가 늘어 다시 설명할 이름, 설명은 있는데
-      배정 행이 없는 기술(갈래가 지워진 경우)만.
+      배정 행이 없는 기술(갈래가 지워진 경우)만. 새 이름·배정만 할 이름이 앞, 다시
+      설명할 이름이 뒤(각각 떼어낸 이름 먼저, 그다음 문서 많은 순). ``limit``이 있으면 앞쪽 몫을
+      ``new_name_share``만큼 두고, 한쪽이 모자란 자리는 다른 쪽이 쓴다.
     - ``all_names``(소급): 위 조건 없이 전부 다시 배정한다(설명은 필요할 때만).
+      떼어낸 이름 먼저, 그다음 문서 많은 순.
     """
     out: list[tuple[NameRow, bool]] = []
     for row in rows:
@@ -147,7 +154,109 @@ def select_targets(
         ):
             out.append((row, False))
     out.sort(key=lambda rd: (not rd[0].detached, -rd[0].doc_count, rd[0].key))
-    return out if limit is None else out[:limit]
+    if all_names:
+        return out if limit is None else out[:limit]
+    fresh = [rd for rd in out if target_group(*rd) != TargetGroup.REFINE]
+    refine = [rd for rd in out if target_group(*rd) == TargetGroup.REFINE]
+    if limit is None:
+        return fresh + refine
+    quota = round(limit * cfg.new_name_share)
+    if cfg.new_name_share > 0:
+        quota = max(1, quota)
+    n_refine = min(len(refine), limit - min(len(fresh), quota))
+    return fresh[: limit - n_refine] + refine[:n_refine]
+
+
+class TargetGroup(str, Enum):
+    """대상이 된 까닭 — CLI의 처리·대기 개수에 쓴다."""
+
+    NEW = "New"  # 설명한 적 없음
+    UNASSIGNED = "Unassigned"  # 설명은 있고 배정 행이 없음
+    REFINE = "Refine"  # 문서가 늘어 다시 설명
+    REASSIGN = "Reassign"  # 설명은 두고 다시 배정(--all·--name)
+
+
+def target_group(row: NameRow, describe: bool) -> TargetGroup:
+    if row.profile is None:
+        return TargetGroup.NEW
+    if describe:
+        return TargetGroup.REFINE
+    # 기술 아님은 배정 행이 없는 게 정상이라 "배정만" 대기가 아니다(--all·--name 재사용).
+    if row.profile.verdict == TechVerdict.NOT_TECHNOLOGY:
+        return TargetGroup.REASSIGN
+    if row.assignment_source is None:
+        return TargetGroup.UNASSIGNED
+    return TargetGroup.REASSIGN
+
+
+def spread_refine(targets: Sequence[tuple[NameRow, bool]]) -> list[tuple[NameRow, bool]]:
+    """다시 설명할 이름을 새 이름·배정만 할 이름 사이에 비율대로 섞는다. 각 쪽 순서는 그대로다.
+
+    시간 상한으로 하루 배치가 중간에 끊겨도 다시 설명 몫이 통째로 빠지지 않게 한다.
+    """
+    fresh: list[tuple[NameRow, bool]] = []
+    refine: list[tuple[NameRow, bool]] = []
+    for rd in targets:
+        (refine if target_group(*rd) == TargetGroup.REFINE else fresh).append(rd)
+    # 다시 설명 쪽만 반 칸 뒤에 둬 첫 새 이름이 늘 앞선다.
+    placed = [
+        ((i + offset) / len(side), order, rd)
+        for order, (side, offset) in enumerate(((fresh, 0.0), (refine, 0.5)))
+        for i, rd in enumerate(side)
+    ]
+    return [rd for _pos, _order, rd in sorted(placed, key=lambda p: p[:2])]
+
+
+def count_groups(targets: Iterable[tuple[NameRow, bool]]) -> Counter[TargetGroup]:
+    return Counter(target_group(row, describe) for row, describe in targets)
+
+
+def rows_after(rows: Iterable[NameRow], plan: AssignPlan) -> list[NameRow]:
+    """``write_plan(plan)`` 뒤에 ``load_name_rows``가 돌려줄 상태. 순수 함수."""
+    profiles = {p.entity_id: p for p in plan.profiles}
+    assignments = {a.entity_id: a for a in plan.assignments}
+    unassigned = {eid for eid, _display in plan.unassign}
+    out: list[NameRow] = []
+    for row in rows:
+        if row.assignment_source == AssignmentSource.MANUAL:
+            out.append(row)
+            continue
+        eid = row.entity_id
+        write = assignments.get(eid)
+        source = row.assignment_source if write is None else AssignmentSource.AUTO
+        if eid in unassigned:
+            source = None
+        profile = row.profile
+        if eid in profiles:
+            profile = _written_profile(profile, profiles[eid], write)
+        detached = row.detached and profile is None
+        out.append(replace(row, profile=profile, assignment_source=source, detached=detached))
+    return out
+
+
+def _written_profile(
+    old: ExistingProfile | None, new: ProfileWrite, write: AssignmentWrite | None
+) -> ExistingProfile | None:
+    if new.keep_existing:
+        return old and replace(old, described_doc_count=new.described_doc_count)
+    # 뜻 여러 개 여부는 ``_existing``처럼 배정 행에서 온다(행을 안 쓰면 기존 것).
+    if write is not None:
+        ambiguous = write.unclassified_reason == UnclassifiedReason.AMBIGUOUS
+        meanings = tuple(write.evidence.get("meanings") or ())
+    else:
+        ambiguous = old is not None and old.ambiguous
+        meanings = old.meanings if old is not None else ()
+    ambiguous = ambiguous and new.verdict == TechVerdict.INSUFFICIENT
+    return ExistingProfile(
+        verdict=new.verdict,
+        not_tech_reason=new.not_tech_reason,
+        kind=new.kind,
+        description=new.description,
+        role_en=new.role_en,
+        described_doc_count=new.described_doc_count,
+        ambiguous=ambiguous,
+        meanings=meanings if ambiguous else (),
+    )
 
 
 # --------------------------------------------------------------------- #
@@ -179,12 +288,21 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
         p.entity_id: p
         for p in (await session.execute(select(TechnologyProfile))).scalars().all()
     }
-    sources = {
-        eid: AssignmentSource(src)
-        for eid, src in (
-            await session.execute(select(RoleAssignment.entity_id, RoleAssignment.source))
-        ).all()
-    }
+    sources: dict[Any, AssignmentSource] = {}
+    ambiguous: dict[Any, tuple[str, ...]] = {}  # 뜻이 여러 개라 미분류인 이름 -> 뜻 목록
+    for eid, src, reason, evidence in (
+        await session.execute(
+            select(
+                RoleAssignment.entity_id,
+                RoleAssignment.source,
+                RoleAssignment.unclassified_reason,
+                RoleAssignment.evidence,
+            )
+        )
+    ).all():
+        sources[eid] = AssignmentSource(src)
+        if reason == UnclassifiedReason.AMBIGUOUS:
+            ambiguous[eid] = tuple((evidence or {}).get("meanings") or ())
     pinned = await pinned_entity_ids(session)
     cut = {eid for pair in await blocked_alias_pairs(session) for eid in pair}
     out: list[NameRow] = []
@@ -199,7 +317,7 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
                 key=key,
                 name=name,
                 doc_count=len(docs),
-                profile=_existing(p) if p is not None else None,
+                profile=_existing(p, ambiguous.get(eid)) if p is not None else None,
                 assignment_source=sources.get(eid),
                 pinned=eid in pinned,
                 detached=p is None and eid in cut,
@@ -208,9 +326,14 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
     return out
 
 
-def _existing(p: TechnologyProfile) -> ExistingProfile:
+def _existing(p: TechnologyProfile, meanings: tuple[str, ...] | None) -> ExistingProfile:
+    verdict = TechVerdict(p.verdict)
+    # 그 뒤에 다시 설명돼 판정이 바뀌었으면 남아 있는 배정 행의 이유는 옛것이다.
+    ambiguous = meanings is not None and verdict == TechVerdict.INSUFFICIENT
     return ExistingProfile(
-        verdict=TechVerdict(p.verdict),
+        verdict=verdict,
+        ambiguous=ambiguous,
+        meanings=meanings if ambiguous else (),
         not_tech_reason=p.not_tech_reason,
         kind=p.kind,
         description=p.description,
@@ -481,6 +604,13 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
     )
     now = func.now()
     for p in plan.profiles:
+        if p.keep_existing:  # 설명·모델·described_at은 그대로
+            await session.execute(
+                update(TechnologyProfile)
+                .where(TechnologyProfile.entity_id == p.entity_id)
+                .values(described_doc_count=p.described_doc_count, updated_at=now)
+            )
+            continue
         values = dict(
             verdict=p.verdict,
             not_tech_reason=p.not_tech_reason,
