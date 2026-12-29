@@ -11,6 +11,7 @@ ARG-313의 하루 배치가 같은 ``plan_aliases`` / ``apply_aliases``를 불�
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -150,6 +151,7 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
         .with_for_update(key_share=True)
     )
 
+    plan = await _without_newly_reported(session, plan)
     removed_ids: list[uuid.UUID] = [link.alias_id for link in plan.removed]
     if removed_ids:
         await session.execute(
@@ -172,6 +174,30 @@ async def apply_aliases(session: AsyncSession, plan: AliasPlan) -> int:
     for start in range(0, len(values), _INSERT_CHUNK):
         await session.execute(pg_insert(EntityAlias).values(values[start : start + _INSERT_CHUNK]))
     return len(added) + len(plan.removed)
+
+
+async def _without_newly_reported(session: AsyncSession, plan: AliasPlan) -> AliasPlan:
+    """계획을 세운 뒤 신고된 이름을 별칭으로 내리는 묶음의 변경을 통째로 뺀다.
+
+    대표가 바뀌면 방금 고친 분류나 "기술 아님"이 가려진다. 옛 연결을 지우기 전에
+    걸러 그 묶음은 지금 그대로 두고, 다음 실행이 신고를 반영해 다시 계산한다.
+    """
+    reported = (await manual_assigned_ids(session) | await pinned_ids(session)) - plan.decided
+    stale = {link.alias_id for link in plan.added} & reported
+    if not stale:
+        return plan
+    links = (*plan.added, *plan.removed)
+    grown = True
+    while grown:  # 이름을 나눠 가진 변경을 끝까지 따라간다
+        ends = {i for link in links for i in (link.alias_id, link.canonical_id)
+                if link.alias_id in stale or link.canonical_id in stale}
+        grown = not ends <= stale
+        stale |= ends
+    return replace(
+        plan,
+        added=tuple(link for link in plan.added if link.alias_id not in stale),
+        removed=tuple(link for link in plan.removed if link.alias_id not in stale),
+    )
 
 
 async def _without_blocked(

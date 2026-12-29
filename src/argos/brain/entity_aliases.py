@@ -483,6 +483,9 @@ class AliasPlan:
     unchanged: int
     held: tuple[HeldPair, ...]
     groups: int
+    # 계획이 이미 반영한 사람의 결정(``manual_assigned``·``pinned``). 쓸 때 이보다 새
+    # 신고가 있으면 그 묶음은 건너뛴다.
+    decided: frozenset[uuid.UUID] = frozenset()
 
     @property
     def changed(self) -> bool:
@@ -601,6 +604,7 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         unchanged=unchanged,
         held=decision.held,
         groups=len(groups),
+        decided=inputs.manual_assigned | inputs.pinned,
     )
 
 

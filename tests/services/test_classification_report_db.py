@@ -1232,6 +1232,40 @@ async def test_apply_aliases_never_chains_after_a_detach_is_undone(side) -> None
         assert await _alias_rows(Session, ns) == rows
 
 
+@pytest.mark.parametrize("kind", ["branch", "not_tech"])
+async def test_report_made_while_alias_plan_waits_keeps_the_canonical(kind) -> None:
+    """대표를 바꾸는 계획이 확인을 기다리는 사이 한 신고가 가려지지 않는다."""
+    from argos.brain import alias_store
+    from argos.brain.entity_aliases import AliasLink
+    from argos.models.entity_alias import AliasRule
+
+    async with _seeded() as (Session, ns):
+        await _prepare_alias(Session, ns)  # alias -> tech (Spacing)
+        rows = await _alias_rows(Session, ns)
+        other = await _add_tech(Session, ns, "other")
+        extra = await _add_tech(Session, ns, "extra")
+        plan = alias_store.AliasPlan(
+            added=(
+                AliasLink(ns.tech, ns.alias, "t", "a", AliasRule.SPACING),  # 대표 바꿈
+                AliasLink(other, extra, "o", "e", AliasRule.SPACING),  # 상관없는 묶음
+            ),
+            removed=(AliasLink(ns.alias, ns.tech, "a", "t", AliasRule.SPACING),),
+            unchanged=0,
+            held=(),
+            groups=2,
+        )
+        if kind == "branch":
+            await _report(Session, ns.tech, ns.b)
+        else:
+            await _not_tech(Session, ns.tech)
+        async with Session() as s:
+            assert await alias_store.apply_aliases(s, plan) == 1
+            await s.commit()
+        after = await _alias_rows(Session, ns)
+        assert after.pop(other)[0] == extra
+        assert after == rows
+
+
 async def test_reported_not_technology_stays_hidden_when_its_alias_grows() -> None:
     from sqlalchemy import delete, update
 
