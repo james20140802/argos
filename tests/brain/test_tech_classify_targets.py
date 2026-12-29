@@ -198,3 +198,25 @@ def test_reused_not_technology_profile_counts_as_reassign():
     rejected = row("n", 4, prof(TechVerdict.NOT_TECHNOLOGY, 4), None)
     ((got, describe),) = select_targets([rejected], CFG, all_names=True)
     assert target_group(got, describe) == TargetGroup.REASSIGN
+
+
+def test_pinned_name_is_never_a_target():
+    pinned = NameRow(entity_id="p", key="p", name="p", doc_count=50, pinned=True)
+    assert select_targets([pinned], CFG) == []
+    assert select_targets([pinned], CFG, all_names=True) == []
+
+
+def test_detached_name_goes_first_and_skips_min_documents():
+    detached = NameRow(entity_id="d", key="d", name="d", doc_count=1, detached=True)
+    empty = NameRow(entity_id="e", key="e", name="e", doc_count=0, detached=True)
+    rows = [row("big", 50), detached, empty]
+    assert [r.key for r, _d in select_targets(rows, CFG)] == ["d", "big"]
+    assert [r.key for r, _d in select_targets(rows, CFG, limit=1)] == ["d"]
+
+
+def test_detached_name_leads_the_new_name_share_and_settles_after_writing():
+    detached = NameRow(entity_id="d", key="d", name="d", doc_count=1, detached=True)
+    rows = [*_new(5), *_refine(5), detached]
+    assert [r.key for r, _d in select_targets(rows, CFG, limit=2)] == ["d", "new00"]
+    after = _after([detached], profiles=(_profile("d"),), assignments=(_assignment("d"),))
+    assert _pending(after) == {}

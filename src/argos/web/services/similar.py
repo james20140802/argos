@@ -2,7 +2,7 @@
 
 같은 아래 갈래로 배정된 다른 기술 중 판정이 ``Technology``인 대표 이름만
 후보다. 같은 이름의 변형(포함 관계)은 '비슷한 기술'이 아니라 같은 기술이므로
-뺀다. 근거 '기사에서 함께 나열됨'은 배정 때 저장한 ``evidence["neighbors"]``를
+뺀다. 사람이 "비슷하지 않아요"로 끊은 상대(ARG-347)도 뺀다. 근거 '기사에서 함께 나열됨'은 배정 때 저장한 ``evidence["neighbors"]``를
 읽기만 한다 — 읽기 전용이고 LLM·마이그레이션 없음.
 """
 from __future__ import annotations
@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
 from argos.models.entity_alias import EntityAlias
+from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
 from argos.models.event_document import EventDocument
 from argos.models.role_assignment import RoleAssignment
 from argos.models.role_branch import RoleBranch
@@ -112,6 +114,41 @@ async def _key_bundles(
     return bundles
 
 
+async def _pair_blocks_exist(session: AsyncSession) -> bool:
+    """마이그레이션(ARG-345) 전 DB에는 표가 없다 — 끊은 쌍 없음으로 본다."""
+    return (
+        await session.scalar(text("SELECT to_regclass('public.entity_pair_blocks') IS NOT NULL"))
+    ) is True
+
+
+async def fetch_blocked_similar(
+    session: AsyncSession, canonical_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """대표 id -> 비슷하지 않다고 끊은 상대 대표 id들. 저장된 id는 지금의 대표로 접는다."""
+    wanted = set(canonical_ids)
+    if not wanted or not await _pair_blocks_exist(session):
+        return {}
+    low_alias, high_alias = aliased(EntityAlias), aliased(EntityAlias)
+    low = func.coalesce(low_alias.canonical_entity_id, EntityPairBlock.low_entity_id)
+    high = func.coalesce(high_alias.canonical_entity_id, EntityPairBlock.high_entity_id)
+    rows = await session.execute(
+        select(low, high)
+        .select_from(EntityPairBlock)
+        .outerjoin(low_alias, low_alias.alias_entity_id == EntityPairBlock.low_entity_id)
+        .outerjoin(high_alias, high_alias.alias_entity_id == EntityPairBlock.high_entity_id)
+        .where(
+            EntityPairBlock.kind == PairBlockKind.NOT_SIMILAR,
+            or_(low.in_(wanted), high.in_(wanted)),
+        )
+    )
+    out: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for a, b in rows.all():
+        for mine, theirs in ((a, b), (b, a)):
+            if mine in wanted:
+                out.setdefault(mine, set()).add(theirs)
+    return out
+
+
 # 언급을 대표로 접은 id. 별칭 행이 없으면 언급된 엔티티 자신이다.
 _CANON_ID = func.coalesce(EntityAlias.canonical_entity_id, DocumentEntity.entity_id)
 
@@ -188,6 +225,9 @@ class _Lookup:
         self.events: dict[uuid.UUID, TechEventRef] = {}
         self.mentions: dict[uuid.UUID, set[uuid.UUID]] = {}
         self._events_done: set[uuid.UUID] = set()
+        self.blocked: dict[uuid.UUID, set[uuid.UUID]] = {}
+        # 기준 기술과 상관없이 목록에서 뺄 기술.
+        self.excluded: set[uuid.UUID] = set()
 
     async def load_assignments(self, ids: Sequence[uuid.UUID]) -> None:
         missing = [i for i in dict.fromkeys(ids) if i not in self.assignments]
@@ -247,6 +287,14 @@ class _Lookup:
         for i in missing:
             self.bundles[i] = got.get(i, set())
 
+    async def load_blocked(self, ids: Sequence[uuid.UUID]) -> None:
+        missing = [i for i in dict.fromkeys(ids) if i not in self.blocked]
+        if not missing:
+            return
+        got = await fetch_blocked_similar(self.session, missing)
+        for i in missing:
+            self.blocked[i] = got.get(i, set())
+
     async def load_events(self, ids: Sequence[uuid.UUID]) -> None:
         missing = [i for i in dict.fromkeys(ids) if i not in self._events_done]
         if not missing:
@@ -266,7 +314,10 @@ async def _similar(lookup: _Lookup, canonical_id: uuid.UUID) -> tuple[SimilarTec
         return ()
 
     all_rows = await lookup.load_candidates(base.branch_id)
-    rows = [r for r in all_rows if r[0] != canonical_id]
+    # 끊은 상대는 상한·'사건 하나당 한 행'보다 먼저 빼서 빈자리를 다음 후보가 채운다.
+    await lookup.load_blocked([canonical_id])
+    hidden = {canonical_id} | lookup.blocked.get(canonical_id, set()) | lookup.excluded
+    rows = [r for r in all_rows if r[0] not in hidden]
     if not rows:
         return ()
 
@@ -408,7 +459,7 @@ async def fetch_event_similar_news(
 ) -> tuple[SimilarNews, ...]:
     """사건에 등장한 기술들의 '비슷한 기술'이 최근에 낸 사건 최대 ``SIMILAR_NEWS_LIMIT``건.
 
-    칩 기술 자체와 이 사건, 최근 사건이 없는 기술은 뺀다. 같은 비슷한 기술·같은
+    칩 기술 자체와 이 사건, 최근 사건이 없는 기술, 칩 어느 하나와라도 끊은 기술은 뺀다. 같은 비슷한 기술·같은
     사건은 한 번만. 최신순(``occurred_at DESC, id DESC``).
     """
     if not chip_entity_ids:
@@ -421,6 +472,8 @@ async def fetch_event_similar_news(
     await lookup.load_assignments(chip_entity_ids)
     await lookup.load_bundles(chip_entity_ids)
     await lookup.load_events(chip_entity_ids)
+    await lookup.load_blocked(chip_entity_ids)
+    lookup.excluded = set().union(*lookup.blocked.values())
     for chip_id in chip_entity_ids:
         for tech in await _similar(lookup, chip_id):
             if tech.entity_id in chip_set or tech.entity_id in seen_techs:

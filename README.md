@@ -304,13 +304,41 @@ uv run argos backfill-images --upgrade-favicons # 파비콘으로 남은 행만 
 
 ### `argos resummarize-events` — 사건 요약·상세 소급
 
-기사별 장문 요약(digest)은 더 만들지 않습니다(`backfill-digests`는 안내만 찍고 끝납니다). 대신 사건마다 묶인 기사 본문 전부로 짧은 요약(2~3문장)과 사건 유형(출시·연구·사고·논란·업데이트·도입)별 소제목 상세를 짓습니다. 이 명령은 기존 사건에 그 형식을 소급합니다. 몇 건을 바꿀지 먼저 보여 주고 확인을 받은 뒤에만 씁니다. 생성에 실패한 사건은 이전 이름·요약을 유지하고, 다시 실행하면 남은 것만 처리합니다.
+기사별 장문 요약(digest)은 더 만들지 않습니다(`backfill-digests`는 안내만 찍고 끝납니다). 대신 사건마다 묶인 기사 본문 전부로 짧은 요약(2~3문장)과 사건 유형(출시·연구·사고·논란·업데이트·도입)별 소제목 상세를 짓습니다. 이 명령은 기존 사건에 그 형식을 소급합니다. 몇 건을 바꿀지 먼저 보여 주고 확인을 받은 뒤에만 씁니다. 생성에 실패한 사건은 이전 이름·요약을 유지하고, 다시 실행하면 남은 것만 처리합니다. 실패한 사건은 `~/.local/state/argos/resummarize_failures.json`에 기억해 두고, 아직 시도하지 않은 사건을 먼저 처리한 뒤에 오래전에 실패한 것부터 다시 시도합니다.
 
 ```bash
 uv run argos resummarize-events --dry-run   # 대상 수·근거 기사 수·예상 시간만 확인 (LLM 호출 없음)
 uv run argos resummarize-events --limit 20  # 최대 20건만 처리
 uv run argos resummarize-events --yes       # 확인 없이 전체 처리
 ```
+
+### `argos reports` — 신고 목록과 채점
+
+```bash
+uv run argos reports          # 화면 메뉴로 한 신고를 새 것부터 (사건 신고는 교정 명령까지)
+uv run argos reports --eval   # 신고한 이름만 자동 배정을 다시 계산해 채점 (LLM, DB 미기록)
+```
+
+### `argos relation-candidates` — 이어진 사건 후보 보고
+
+이름이 겹치고 시간 순서가 분명한 사건 쌍의 수와 유사도 분포, 칸별 제목 예시를 보여 줍니다. 모델을 부르지 않고 DB에 쓰지 않습니다. 유사도 구간(`event_detection.relation_similarity_min`/`max`)의 기본값은 잠정값이라 이 보고를 보고 정합니다.
+
+```bash
+uv run argos relation-candidates               # 칸별 예시 3개
+uv run argos relation-candidates --examples 10
+```
+
+#### 이어진 사건 판정 (기본 꺼짐)
+
+켜면 `argos correct-events`가 교정을 반영한 뒤, 유사도 구간 안의 후보 쌍을 작은 모델(`ollama.model_triage`)에 물어 판정과 근거를 `event_relations` 표에 저장합니다. 한 번 실행에 `relation_judge_max_pairs`(기본 300)쌍까지만 묻습니다. 모델·프롬프트 버전·두 사건의 소속 문서가 그대로인 쌍은 저장된 판정을 쓰고 다시 묻지 않으며, 상한에도 세지 않습니다. 판정이 실패해도 교정 결과는 그대로입니다. 표가 없으면 `alembic upgrade head`를 먼저 실행하세요.
+
+```toml
+# ~/.config/argos/config.toml
+[event_detection]
+relation_judge_enabled = true
+```
+
+켜기 전에 `argos relation-candidates`로 유사도 구간을 먼저 정하세요. 합쳐지거나 갈라진 사건의 관계 줄은 판정이 꺼져 있어도 `correct-events`가 교정 뒤에 지웁니다. 지운 쌍은 그 사건이 다시 요약된 뒤에 다시 묻습니다. 판정 출력에 `이름 대기`가 있으면 `argos resummarize-events`를 실행하세요.
 
 ## Testing
 

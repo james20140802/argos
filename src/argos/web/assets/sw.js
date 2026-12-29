@@ -59,8 +59,12 @@
  * v26: ARG-321 morning-briefing push — `push` / `notificationclick` handlers
  *     below. No precached asset changed; bumped so the new worker activates
  *     with a fresh cache generation alongside the new handlers.
+ * v27: ARG-346 report menu on the tech page (argos.css + new report-menu.js).
+ *     Bumped so v26 clients pick up the menu styles and precache its script.
+ *     ARG-348 changes the same two assets (leaving a removed tech page).
+ *     ARG-350 changes them too (event page report menu; app flash on history save).
  */
-const CACHE_VERSION = 'argos-v26';
+const CACHE_VERSION = 'argos-v27';
 // Navigations we treat as the cacheable app shell. Everything else (e.g.
 // /item/{id} detail pages) carries changing per-item state and must never be
 // served from a stale cache, so it stays network-only.
@@ -79,6 +83,7 @@ const PRECACHE_ASSETS = [
   '/static/js/portfolio-timeline.js',
   '/static/js/view-transitions.js',
   '/static/js/instant-nav.js',
+  '/static/js/report-menu.js',
 ];
 
 // Only a real, final 200 may enter the cache — never an error page, a 401

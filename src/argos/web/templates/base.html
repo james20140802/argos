@@ -68,6 +68,8 @@
   <div class="refresh-spinner" aria-hidden="true"></div>
 
   <main id="main" class="page {% block page_class %}{% endblock %}">
+    {# 떠난 화면의 신고 확인·되돌리기 한 줄 (ARG-348). report-menu.js가 채운다. #}
+    <div id="app-flash" aria-live="polite"></div>
     {% block content %}{% endblock %}
   </main>
 
@@ -94,6 +96,7 @@
      sw.js's APP_SHELL on purpose — a plain runtime network load is enough and
      avoids bumping CACHE_VERSION here (see sw.js comment). #}
   <script src="/static/js/feed-events.js?v={{ asset_v | default('dev') }}" defer></script>
+  <script src="/static/js/report-menu.js?v={{ asset_v | default('dev') }}" defer></script>
   <script src="/static/js/instant-nav.js?v={{ asset_v | default('dev') }}" defer></script>
 </body>
 </html>

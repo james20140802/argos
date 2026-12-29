@@ -159,3 +159,30 @@ def test_assignment_resolution_matches_the_nightly_objective():
             join_threshold=0.55,
             leiden_resolution=override,
         ).assignment_resolution == pytest.approx(0.55)
+
+
+def test_relation_defaults():
+    cfg = EventDetectionConfig()
+    assert cfg.relation_similarity_min == pytest.approx(0.45)
+    assert cfg.relation_similarity_max == pytest.approx(0.80)
+    assert cfg.relation_lookback_days == pytest.approx(90.0)
+    assert cfg.relation_min_gap_days == pytest.approx(1.0)
+
+
+def test_relation_band_must_be_ordered():
+    with pytest.raises(ValidationError):
+        EventDetectionConfig(relation_similarity_min=0.9, relation_similarity_max=0.5)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"relation_similarity_min": -0.1},
+        {"relation_similarity_max": 1.1},
+        {"relation_lookback_days": 0},
+        {"relation_min_gap_days": -1},
+    ],
+)
+def test_relation_values_out_of_range_are_rejected(override):
+    with pytest.raises(ValidationError):
+        EventDetectionConfig(**override)

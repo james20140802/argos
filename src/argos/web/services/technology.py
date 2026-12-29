@@ -83,6 +83,14 @@ class BranchPageView:
 
 
 @dataclass(frozen=True)
+class BranchChoiceGroup:
+    """신고에서 고를 수 있는 갈래 — 위 갈래 하나와 그 아래 갈래들 (ARG-346)."""
+
+    parent: BranchRef
+    children: tuple[BranchRef, ...]
+
+
+@dataclass(frozen=True)
 class TechPageView:
     entity_id: uuid.UUID
     name: str
@@ -91,6 +99,8 @@ class TechPageView:
     branch_path: tuple[BranchRef, ...]
     aliases: tuple[str, ...]
     events: tuple[TechEventRef, ...]
+    # 떼어낼 수 있는 이름 — ``entity_aliases``에 붙은 것들, 이름순 (ARG-349).
+    alias_refs: tuple[TechRef, ...] = ()
 
 
 async def resolve_canonical_id(
@@ -159,16 +169,18 @@ async def fetch_tech_page(
     name = names.display if names is not None else entity.name
     aliases = names.aliases if names is not None else ()
 
-    member_ids = [canonical_id]
-    member_ids += list(
-        (
-            await session.execute(
-                select(EntityAlias.alias_entity_id).where(
-                    EntityAlias.canonical_entity_id == canonical_id
-                )
-            )
-        ).scalars()
+    attached = (
+        await session.execute(
+            select(Entity.id, Entity.name)
+            .join(EntityAlias, EntityAlias.alias_entity_id == Entity.id)
+            .where(EntityAlias.canonical_entity_id == canonical_id)
+        )
+    ).all()
+    alias_refs = sorted(
+        (TechRef(entity_id=i, name=n) for i, n in attached),
+        key=lambda t: (t.name.casefold(), str(t.entity_id)),
     )
+    member_ids = [canonical_id, *(t.entity_id for t in alias_refs)]
     events = (
         await session.execute(
             select(TechEvent)
@@ -189,6 +201,7 @@ async def fetch_tech_page(
         description=profile.description or None,
         branch_path=await _branch_path(session, canonical_id),
         aliases=tuple(aliases),
+        alias_refs=tuple(alias_refs),
         events=tuple(
             TechEventRef(
                 id=e.id,
@@ -306,3 +319,46 @@ async def fetch_branch_page(
             for b in targets
         ),
     )
+
+
+async def fetch_branch_choices(session: AsyncSession) -> tuple[BranchChoiceGroup, ...]:
+    """확정 갈래를 위 갈래별로 — position, 이름 순. 아래 갈래 없는 위 갈래는 뺀다."""
+    rows = (
+        await session.execute(
+            select(RoleBranch.id, RoleBranch.name, RoleBranch.parent_id).order_by(
+                RoleBranch.position, RoleBranch.name
+            )
+        )
+    ).all()
+    children: dict[uuid.UUID, list[BranchRef]] = {}
+    for branch_id, name, parent_id in rows:
+        if parent_id is not None:
+            children.setdefault(parent_id, []).append(BranchRef(id=branch_id, name=name))
+    return tuple(
+        BranchChoiceGroup(
+            parent=BranchRef(id=branch_id, name=name), children=tuple(children[branch_id])
+        )
+        for branch_id, name, parent_id in rows
+        if parent_id is None and branch_id in children
+    )
+
+
+async def fetch_current_choice(
+    session: AsyncSession, canonical_id: uuid.UUID
+) -> Optional[str]:
+    """갈래 목록에서 표시할 현재 값 — 갈래 id, 신고한 "해당 없음"이면 ``"none"``."""
+    # Lazy: 웹 앱 import 그래프에 argos.services를 넣지 않는다(위 names_for와 같은 이유).
+    from argos.services.classification_report import REPORTED_NONE
+
+    row = (
+        await session.execute(
+            select(RoleAssignment.branch_id, RoleAssignment.unclassified_reason).where(
+                RoleAssignment.entity_id == canonical_id
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    if row.branch_id is not None:
+        return str(row.branch_id)
+    return "none" if row.unclassified_reason == REPORTED_NONE else None

@@ -2,50 +2,5 @@
 {% block title %}{{ tech.name }} · ARGOS{% endblock %}
 {% block content %}
 {# 기술 페이지 (ARG-318). 대표 이름 하나가 한 페이지다. 갈래 이름은 갈래 페이지(ARG-320)로 잇는다. #}
-<article class="detail detail--tech" data-entity-id="{{ tech.entity_id }}">
-  <a class="back-link" href="/feed">
-    <svg aria-hidden="true" viewBox="0 0 12 20" width="10" height="17"><path d="M10 2 2 10l8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    관측 피드
-  </a>
-
-  <header class="detail-head">
-    <h1 class="detail-title tech-name">{{ tech.name }}</h1>
-    {% if tech.description %}<p class="tech-description">{{ tech.description }}</p>{% endif %}
-    {% if tech.branch_path %}
-    <nav class="tech-path" aria-label="역할 갈래">
-      {% for branch in tech.branch_path %}
-      {% if not loop.first %}<span class="tech-path__sep" aria-hidden="true"> › </span>{% endif %}
-      <a class="tech-path__branch" href="/branch/{{ branch.id }}">{{ branch.name }}</a>
-      {% endfor %}
-    </nav>
-    {% else %}
-    <p class="tech-path tech-path--none"><span class="tech-path__branch">미분류</span></p>
-    {% endif %}
-    {% if tech.aliases %}
-    <p class="tech-aliases">다른 이름: {{ tech.aliases | join(", ") }}</p>
-    {% endif %}
-  </header>
-
-  {# 비슷한 역할 (ARG-327): 같은 아래 갈래의 다른 기술. 근거 없는 줄은 나열 문구를 달지 않는다. #}
-  {% if similar %}
-  <section class="tech-similar" aria-labelledby="similar-title">
-    <h2 class="tech-similar__title" id="similar-title">비슷한 역할</h2>
-    <ul class="tech-similar__list">
-      {% for s in similar %}
-      <li class="tech-similar__item">
-        <a class="tech-similar__name" href="{{ s.href }}">{{ s.name }}</a>
-        {% if s.latest_event %}<a class="tech-similar__event" href="/event/{{ s.latest_event.id }}">{{ s.latest_event.title }}</a>{% endif %}
-        <span class="tech-similar__branch">같은 갈래: <a href="/branch/{{ s.branch.id }}">{{ s.branch.name }}</a></span>
-        {% if s.colisted_count %}
-        <span class="tech-similar__why">기사에서 함께 나열됨 {{ s.colisted_count }}회</span>
-        {% if s.colisted_example %}<q class="tech-similar__quote">{{ s.colisted_example }}</q>{% endif %}
-        {% endif %}
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-
-  {% include "_tech_timeline.html" %}
-</article>
+{% include "_tech_page.html" %}
 {% endblock %}

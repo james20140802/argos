@@ -78,6 +78,8 @@ def _job(argv: list[str]) -> str | None:
         (["taxonomy", "apply"], None),
         (["taxonomy", "apply", "--dry-run"], None),
         (["taxonomy", "why", "x"], None),
+        (["reports"], None),
+        (["reports", "--eval"], "reports eval"),
         # 코드 확인 행
         (["resummarize-events"], "resummarize-events"),
         (["resummarize-events", "--dry-run"], None),
@@ -259,3 +261,9 @@ def test_config_flag_is_applied_before_turn_is_decided(
     assert settings.user is not original_user
     assert seen == ([True] if file_enables else [False])
     assert turn_is_held() is False
+
+
+def test_relation_candidates_takes_no_model_turn():
+    # ARG-341: 읽기 전용 보고 — 모델을 부르지 않으므로 순번을 쥐지 않는다.
+    args = cli._build_parser().parse_args(["relation-candidates"])
+    assert cli._model_turn_job(args) is None

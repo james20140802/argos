@@ -194,6 +194,7 @@ async def generate_event_naming(
     client: OllamaClient | None = None,
     keep_alive: str | int = "5m",
     label: str | None = None,
+    failure_out: list[str] | None = None,
 ) -> EventDetail | None:
     """근거 기사들로 사건 제목·요약·유형·소제목 상세를 짓는다. 실패하면 ``None``.
 
@@ -203,9 +204,19 @@ async def generate_event_naming(
 
     ``client``를 넘기면 재사용한다 -- 백필이 배치 전체에서 모델을 한 번만
     적재하기 위해서다. ``label``은 로그에 찍을 사건 식별자다.
+
+    ARG-353: ``failure_out``을 주면 ``None``을 돌릴 때 사람이 읽을 **최종 이유
+    하나**를 append한다(두 시도의 이유가 다르면 마지막 것). 성공하면 건드리지
+    않는다. 반환 형식을 바꾸지 않으려고 ``stats_out``처럼 out 인자로 낸다.
     """
+
+    def _fail(reason: str) -> None:
+        if failure_out is not None:
+            failure_out.append(reason)
+
     evidence_docs = [doc for doc in docs if (doc.title or doc.body)]
     if not evidence_docs:
+        _fail("근거 기사 없음")
         return None
 
     cfg = settings.user.event_summary
@@ -250,6 +261,7 @@ async def generate_event_naming(
     chunk_count = 1
     detail: EventDetail | None = None
     attempts = 0
+    reason = ""
     try:
         items = blocks
         depth = 0
@@ -261,6 +273,7 @@ async def generate_event_naming(
                 logger.warning(
                     "generate_event_naming: evidence still over budget after %d folds", depth
                 )
+                _fail("기사 정리 실패")
                 return None
             if depth == 0:
                 chunk_count = len(chunks)
@@ -273,6 +286,7 @@ async def generate_event_naming(
                 memo = clean_raw(raw or "")[:memo_cap]
                 if not memo:
                     logger.warning("generate_event_naming: empty fact memo")
+                    _fail("기사 정리 실패")
                     return None
                 memos.append(f"[notes {len(memos) + 1}]\n{memo}")
             items = memos
@@ -305,6 +319,7 @@ async def generate_event_naming(
                     label or "-",
                     attempts,
                 )
+                reason = "출력 형식 오류"
                 continue
             missing = missing_names(candidate.text(), required)
             if missing:
@@ -314,11 +329,13 @@ async def generate_event_naming(
                     attempts,
                     missing,
                 )
+                reason = f"빠진 이름: {', '.join(missing)}"
                 continue
             detail = candidate
             break
     except Exception as exc:  # noqa: BLE001
         logger.warning("generate_event_naming failed: %r", exc)
+        _fail(f"모델 호출 오류 ({type(exc).__name__})")
         return None
 
     logger.info(
@@ -333,6 +350,8 @@ async def generate_event_naming(
         log.prompt_tokens,
         time.monotonic() - log.started,
     )
+    if detail is None:
+        _fail(reason)
     return detail
 
 
@@ -344,6 +363,7 @@ async def apply_event_naming(
     client: OllamaClient | None = None,
     keep_alive: str | int = "5m",
     expected_updated_at: datetime | None = None,
+    failure_out: list[str] | None = None,
 ) -> bool:
     """사건에 이름·요약·유형·소제목 상세를 지어 붙이고 ``naming_stale``을 내린다.
 
@@ -362,9 +382,16 @@ async def apply_event_naming(
     ``updated_at``은 ``TimestampMixin``의 ``onupdate``라 Core ``update()``에도
     붙는다. 온라인 경로는 방금 만든 사건을 자기 트랜잭션 안에서 명명하므로
     끼어들 여지가 없어 가드를 넘기지 않는다(기본값 ``None``).
+
+    ARG-353: ``False``면 ``failure_out``에 최종 이유 하나가 담긴다
+    (:func:`generate_event_naming` 참고).
     """
     naming = await generate_event_naming(
-        docs, client=client, keep_alive=keep_alive, label=str(event_id)
+        docs,
+        client=client,
+        keep_alive=keep_alive,
+        label=str(event_id),
+        failure_out=failure_out,
     )
     if naming is None:
         return False
@@ -386,5 +413,7 @@ async def apply_event_naming(
             "apply_event_naming: %s changed while naming ran — leaving it stale",
             event_id,
         )
+        if failure_out is not None:
+            failure_out.append("처리 중 사건이 바뀜")
         return False
     return True

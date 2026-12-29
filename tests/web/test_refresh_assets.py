@@ -102,7 +102,7 @@ def test_sw_precaches_refresh_js_and_bumps_version():
     # Dwell events; bumped to v18 so installed clients pick it up (v19:
     # ARG-243 redesign of the precached argos.css).
     assert "/static/js/feed-events.js" in body
-    assert "argos-v26" in body  # v26: ARG-321 push handlers
+    assert "argos-v27" in body  # v27: ARG-346 report menu
     assert "argos-shell-refresh" in body     # message 리스너
 
 
