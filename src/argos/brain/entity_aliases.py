@@ -104,6 +104,7 @@ def build_alias_groups(
     blocked: frozenset[frozenset[str]] = frozenset(),
     current: Mapping[str, str] | None = None,
     manual: frozenset[str] = frozenset(),
+    pinned: frozenset[str] = frozenset(),
 ) -> list[AliasGroup]:
     """간선을 union-find로 묶고 묶음마다 대표 이름 하나를 정한다. 결정적이다.
 
@@ -113,10 +114,15 @@ def build_alias_groups(
     않는다(가려진 이름이 대표가 되면 그 기술의 페이지가 사라진다). 없거나 둘 이상이면 문서 수가 가장 많은
     이름이고, 동률이면 짧은 키, 그다음 사전순이다.
 
+    "기술 아님"으로 고정한 이름(``pinned``)은 묶음의 나머지가 모두 지금 그 이름의
+    별칭일 때만 대표로 남는다 — 없앤 페이지가 다른 표기로 되살아나지 않게. 따로 있던
+    이름이 하나라도 들어오면 원래 규칙이다(진짜 기술을 가리지 않게).
+
     ``blocked``(사람이 끊은 쌍)는 한 묶음에 들어가지 않는다 — 제3의 이름을 거쳐서도.
     그런 묶음을 만들 간선은 건너뛴다. 이때 ``current``(별칭 -> 지금 대표)로 지금 같은
     대표를 가진 이름끼리 먼저 잇는다: 제3의 이름이 원래 기술을 떠나지 않게.
     """
+    now = current or {}
     parent: dict[str, str] = {}
 
     def find(x: str) -> str:
@@ -132,7 +138,6 @@ def build_alias_groups(
         if version_signature(edge.a) == version_signature(edge.b)
     ]
     if blocked:
-        now = current or {}
         # 안정 정렬 — 같은 순위 안에서는 위의 결정적 순서가 남는다.
         ordered.sort(key=lambda e: now.get(e.a, e.a) != now.get(e.b, e.b))
 
@@ -160,7 +165,9 @@ def build_alias_groups(
     for names in members.values():
         if len(names) < 2:
             continue
-        held = names & manual
+        held = names & manual or {
+            p for p in names & pinned if all(now.get(n) == p for n in names - {p})
+        }
         canonical = min(
             held if len(held) == 1 else names,
             key=lambda n: (-doc_counts.get(n, 0), len(n), n),
@@ -455,6 +462,8 @@ class AliasInputs:
     # 배정이 ``Manual``("해당 없음" 포함)인 이름 — 지금 별칭이 아니면 묶음의 대표로
     # 우선한다(ARG-317).
     manual_assigned: frozenset[uuid.UUID] = frozenset()
+    # 사람이 "기술 아님"으로 고정한 이름(ARG-348).
+    pinned: frozenset[uuid.UUID] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -537,6 +546,7 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
             for i in inputs.manual_assigned - {row.alias_id for row in inputs.existing}
             if i in entity_by_id
         ),
+        frozenset(entity_by_id[i].key for i in inputs.pinned if i in entity_by_id),
     )
 
     desired: dict[uuid.UUID, AliasLink] = {}

@@ -29,6 +29,7 @@ from argos.config import settings
 from argos.models.entity import Entity
 from argos.models.entity_alias import AliasRule, EntityAlias
 from argos.models.entity_pair_block import EntityPairBlock, PairBlockKind
+from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.tech_item import TechItem
 
@@ -77,6 +78,16 @@ async def manual_assigned_ids(session: AsyncSession) -> frozenset[uuid.UUID]:
     )
 
 
+async def pinned_ids(session: AsyncSession) -> frozenset[uuid.UUID]:
+    """사람이 "기술 아님"으로 고정한 이름 그대로 (ARG-348). 표가 없는 옛 DB면 없음."""
+    exists = await session.scalar(
+        text("SELECT to_regclass('public.not_technology_pins') IS NOT NULL")
+    )
+    if exists is not True:
+        return frozenset()
+    return frozenset(await session.scalars(select(NotTechnologyPin.entity_id)))
+
+
 async def load_inputs(session: AsyncSession) -> AliasInputs:
     """읽기 전용. 테이블이 아직 없으면 기존 별칭은 비어 있는 것으로 본다."""
     rows = (await session.execute(select(Entity.id, Entity.normalized_key, Entity.name))).all()
@@ -107,6 +118,7 @@ async def load_inputs(session: AsyncSession) -> AliasInputs:
         existing=existing,
         blocked=await blocked_alias_pairs(session),
         manual_assigned=await manual_assigned_ids(session),
+        pinned=await pinned_ids(session),
     )
 
 

@@ -1232,6 +1232,56 @@ async def test_apply_aliases_never_chains_after_a_detach_is_undone(side) -> None
         assert await _alias_rows(Session, ns) == rows
 
 
+async def test_reported_not_technology_stays_hidden_when_its_alias_grows() -> None:
+    from sqlalchemy import delete, update
+
+    from argos.brain import alias_store
+    from argos.models.document_entity import DocumentEntity
+    from argos.models.entity import Entity
+    from argos.models.entity_alias import AliasRule, EntityAlias
+    from argos.models.tech_item import CategoryType, TechItem
+
+    async with _seeded() as (Session, ns):
+        key, spaced = f"zzarg{ns.sfx}hug face", f"zzarg{ns.sfx}hugface"
+        items: list = []
+        try:
+            async with Session() as s:
+                for eid, name in ((ns.tech, key), (ns.alias, spaced)):
+                    await s.execute(
+                        update(Entity).where(Entity.id == eid).values(name=name, normalized_key=name)
+                    )
+                await s.execute(
+                    update(EntityAlias)
+                    .where(EntityAlias.alias_entity_id == ns.alias)
+                    .values(rule=AliasRule.SPACING)
+                )
+                await s.commit()
+            await _not_tech(Session, ns.tech)
+            async with Session() as s:
+                for _ in range(3):
+                    item = TechItem(
+                        title="zzarg317",
+                        source_url=f"https://e.example/zzarg317/{uuid.uuid4()}",
+                        raw_content="x",
+                        category=CategoryType.MAINSTREAM,
+                    )
+                    s.add(item)
+                    await s.flush()
+                    items.append(item.id)
+                    s.add(DocumentEntity(tech_item_id=item.id, entity_id=ns.alias))
+                await s.commit()
+            async with Session() as s:
+                await alias_store.apply_aliases(s, await alias_store.plan_aliases(s))
+                await s.commit()
+            assert (await _alias_rows(Session, ns))[ns.alias][0] == ns.tech
+            # 화면은 어느 표기로 들어와도 대표로 접어서 연다.
+            assert await _page(Session, ns.tech) is None
+        finally:
+            async with Session() as s:
+                await s.execute(delete(TechItem).where(TechItem.id.in_(items)))
+                await s.commit()
+
+
 async def test_night_description_name_skips_detached_spelling() -> None:
     from sqlalchemy import update
 

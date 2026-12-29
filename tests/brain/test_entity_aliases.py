@@ -614,3 +614,33 @@ def test_alias_canonical_ignores_a_manual_row_on_a_name_that_is_now_an_alias():
     )
     plan = ea.compute_alias_plan(replace(inputs, manual_assigned=frozenset({ids["hug face"]})))
     assert not plan.changed
+
+
+def _pinned_plan(existing, doc_counts, keys=("hug face", "hugface")):
+    """``hug face``가 "기술 아님"으로 고정된 상태의 계획 (ARG-348)."""
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    return ea.compute_alias_plan(
+        ea.AliasInputs(
+            entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+            doc_counts=doc_counts,
+            texts=(),
+            existing=tuple(
+                ea.ExistingAlias(ids[a], ids[c], ea.AliasRule.SPACING) for a, c in existing
+            ),
+            pinned=frozenset({ids["hug face"]}),
+        )
+    )
+
+
+def test_pinned_canonical_stays_when_only_its_own_alias_grows():
+    plan = _pinned_plan([("hugface", "hug face")], {"hugface": 50, "hug face": 1})
+    assert not plan.changed
+
+
+def test_pinned_name_does_not_take_over_a_name_that_was_not_its_alias():
+    # 따로 있던 이름은 진짜 기술일 수 있다 — 고정한 이름이 대표가 되어 가리면 안 된다.
+    plan = _pinned_plan([], {"hugface": 50, "hug face": 1})
+    assert {link.canonical_key for link in plan.added} == {"hugface"}
+    keys = ("hug face", "hugface", "hugf ace")
+    plan = _pinned_plan([("hugface", "hug face")], {"hugf ace": 50}, keys)
+    assert {link.canonical_key for link in plan.added} == {"hugf ace"}
