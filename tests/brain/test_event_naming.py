@@ -263,6 +263,70 @@ async def test_names_not_in_the_evidence_are_not_required():
 
 
 # ---------------------------------------------------------------------------
+# ARG-353: 실패 이유는 out 인자로 나간다
+# ---------------------------------------------------------------------------
+
+_NO_DUET = _reply(title="앤트로픽, 새 모드 출시", summary="Anthropic이 냈다.")
+
+
+@pytest.mark.asyncio
+async def test_failure_out_reports_missing_names():
+    why: list[str] = []
+    client = _client(_NO_DUET, _NO_DUET)
+    assert await generate_event_naming([_DUET], client=client, failure_out=why) is None
+    assert why == ["빠진 이름: Claude Duet"]
+
+
+@pytest.mark.asyncio
+async def test_failure_out_reports_last_attempt_reason():
+    why: list[str] = []
+    client = _client(_NO_DUET, "{not json")
+    assert await generate_event_naming([_DUET], client=client, failure_out=why) is None
+    assert why == ["출력 형식 오류"]
+
+
+@pytest.mark.asyncio
+async def test_failure_out_reports_model_error_class():
+    from argos.brain.ollama_client import OllamaInfraError
+
+    why: list[str] = []
+    client = AsyncMock()
+    client.query = AsyncMock(side_effect=OllamaInfraError("down"))
+    assert await generate_event_naming([_DUET], client=client, failure_out=why) is None
+    assert why == ["모델 호출 오류 (OllamaInfraError)"]
+
+
+@pytest.mark.asyncio
+async def test_failure_out_reports_missing_evidence():
+    why: list[str] = []
+    assert await generate_event_naming([], client=_client(_reply()), failure_out=why) is None
+    assert why == ["근거 기사 없음"]
+
+
+@pytest.mark.asyncio
+async def test_failure_out_stays_empty_on_success_after_retry():
+    why: list[str] = []
+    client = _client("{not json", _reply(title="Anthropic, Claude Duet 출시"))
+    assert await generate_event_naming([_DUET], client=client, failure_out=why) is not None
+    assert why == []
+
+
+@pytest.mark.asyncio
+async def test_apply_reports_event_changed_meanwhile():
+    from argos.brain.event_naming import apply_event_naming
+
+    why: list[str] = []
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=MagicMock(rowcount=0))
+    assert await apply_event_naming(
+        session, uuid.uuid4(), [EvidenceDoc(title="a")], client=_client(_reply()),
+        expected_updated_at=datetime(2026, 9, 2, 4, 0, tzinfo=timezone.utc),
+        failure_out=why,
+    ) is False
+    assert why == ["처리 중 사건이 바뀜"]
+
+
+# ---------------------------------------------------------------------------
 # apply_event_naming
 # ---------------------------------------------------------------------------
 
@@ -446,7 +510,9 @@ async def test_memo_call_failure_returns_none(small_budget):
 async def test_empty_memo_returns_none(small_budget):
     client = AsyncMock()
     client.query = AsyncMock(return_value="   ")
-    assert await generate_event_naming(_big_docs(), client=client) is None
+    why: list[str] = []
+    assert await generate_event_naming(_big_docs(), client=client, failure_out=why) is None
+    assert why == ["기사 정리 실패"]
 
 
 @pytest.mark.asyncio
@@ -455,7 +521,9 @@ async def test_fold_depth_exceeded_returns_none(small_budget, monkeypatch):
 
     monkeypatch.setattr(en, "MAX_FOLD_DEPTH", 0)
     client = _scripted_client()
-    assert await generate_event_naming(_big_docs(), client=client) is None
+    why: list[str] = []
+    assert await generate_event_naming(_big_docs(), client=client, failure_out=why) is None
+    assert why == ["기사 정리 실패"]
     client.query.assert_not_awaited()
 
 

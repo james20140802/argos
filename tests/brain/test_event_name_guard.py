@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from argos.brain.event_detail_schema import missing_names, required_names
 from argos.brain.event_summary_input import per_doc_budget
 
@@ -135,7 +137,11 @@ def test_no_names_or_no_titles_means_nothing_required():
 
 
 def test_headline_fragments_are_not_required():
-    """소급 실측(2026-10-29): 헤드라인 조각이 필수로 걸려 기사 1건 사건이 두 번 다 실패하던 것."""
+    """소급 실측(2026-10-29): 헤드라인 조각이 필수로 걸려 기사 1건 사건이 두 번 다 실패하던 것.
+
+    ``LLM``은 예전엔 필수로 남겼으나 ARG-352부터 흔한 약어라 빠진다 — 한국어 요약은
+    약어를 빼거나 풀어 쓰는 것이 정당하다.
+    """
     title = "Letting Large Models Debate: The First Multilingual LLM Debate Competition"
     body = "We let large models debate each other. Each LLM argues in turn; the debate is judged."
     required = required_names(
@@ -143,8 +149,7 @@ def test_headline_fragments_are_not_required():
         f"{title}\n{body}",
         titles=[title],
     )
-    assert required == ["LLM"]
-    assert missing_names("다국어 LLM 토론 대회가 열렸다", required) == []
+    assert required == []
 
 
 def test_marked_name_inside_a_fragment_is_kept_as_its_core():
@@ -212,6 +217,120 @@ def test_fragment_filter_never_promotes_a_name_that_was_not_required():
         titles=[title],
     )
     assert required == []
+
+
+def _required_from_title(name: str, title: str) -> list[str]:
+    evidence = f"{title}\n{name} is mentioned in the body too."
+    return required_names([[name]], evidence, titles=[title])
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "HN", "RUN", "LLMs", "APIs", "GPU's", "AI", "OS", "MB", "FAST",
+        "AI-Native", "LLM-as-a-Judge", "CI/CD", "US",
+    ],
+)
+def test_common_acronyms_are_not_required(token):
+    """ARG-352: 흔한 약어·일반어는 요약에서 빠져도 정당하다."""
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["OpenAI", "GPT-5", "SQLite", "IBM", "AWS", "ChatGPT", "AI-2027", "Traceforce.ai"],
+)
+def test_real_names_stay_required(name):
+    assert _required_from_title(name, f"Show {name} something") == [name]
+
+
+def test_show_hn_title_requires_only_the_product():
+    title = "Show HN: Traceforce – SQLite for agents"
+    required = required_names(
+        [["Show HN", "HN", "SQLite"]],
+        f"{title}\nShow HN post about SQLite.",
+        titles=[title],
+    )
+    assert required == ["SQLite"]
+
+
+def test_run_title_requires_nothing():
+    assert _required_from_title("RUN", "RUN: a small tool") == []
+
+
+def test_mixed_name_keeps_the_company():
+    assert _required_from_title("OpenAI API", "OpenAI API update") == ["OpenAI"]
+
+
+def test_acronym_only_run_is_not_replaced_by_a_later_name():
+    """옛 핵심 ``AI``의 일부만 허용한다 — 뒤의 ``GPT-5``가 새로 필수가 되지 않는다."""
+    assert _required_from_title("AI for GPT-5", "AI for GPT-5 users") == []
+
+
+def test_transliterated_openai_still_fails():
+    required = _required_from_title("OpenAI API", "OpenAI API update")
+    assert missing_names("오픈AI가 API를 냈다", required) == ["OpenAI"]
+
+
+@pytest.mark.parametrize("token", ["API-First", "Text-to-SQL"])
+def test_joined_word_led_by_acronym_or_holding_a_connective_is_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize("name", ["Meta-AI", "Open-AI", "Character-AI"])
+def test_hyphenated_product_ending_in_an_acronym_stays_required(name):
+    """뒤에 붙은 약어만으로는 일반어가 아니다 — 회사·제품 이름이 이 꼴이다."""
+    assert _required_from_title(name, f"Show {name} something") == [name]
+
+
+@pytest.mark.parametrize("token", ["U.S.", "U.K.", "U.S.A.", "U.S.'s"])
+def test_dotted_abbreviations_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    (
+        "SSH TLS USB PC ID IP TTS RL LTE PII FLOP DOCX EN DE SF YC DATA TIME PATH CALL "
+        "INDEX MIN NATIVE"
+    ).split(),
+)
+def test_acronyms_from_the_backlog_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
+
+
+@pytest.mark.parametrize("batch", ["YC S26", "YC W25", "YC F26", "YC X25"])
+def test_yc_batch_tags_require_nothing(batch):
+    assert _required_from_title(batch, f"Launch HN: Traceforce ({batch})") == []
+
+
+def test_batch_shaped_token_without_yc_is_unchanged():
+    assert _required_from_title("Galaxy S26", "Galaxy S26 announced") == ["S26"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "IBM", "AWS", "NVIDIA", "AMD", "MCP", "LEGO", "CERN", "AT&T", "RISC-V", "GPT-OSS",
+        "DBS", "KBS", "ENS", "CIS", "ARS", "MLS", "OSS", "D.B.S",
+    ],
+)
+def test_all_caps_real_names_stay_required(name):
+    assert _required_from_title(name, f"Show {name} something") == [name]
+
+
+def test_company_before_a_common_acronym_is_kept():
+    assert _required_from_title("AMD GPU", "AMD GPU roadmap") == ["AMD"]
+
+
+def test_bank_name_ending_in_capital_s_is_not_read_as_a_plural():
+    """``DBS``는 ``DB``의 복수형이 아니다 — 복수 표시는 소문자 ``s``뿐이다."""
+    assert _required_from_title("DBS Bank", "DBS Bank update") == ["DBS"]
+
+
+@pytest.mark.parametrize("token", ["GPUs", "FLOPs"])
+def test_lowercase_plural_acronyms_are_not_required(token):
+    assert _required_from_title(token, f"Show {token} something") == []
 
 
 def test_per_doc_budget_splits_and_clamps():
