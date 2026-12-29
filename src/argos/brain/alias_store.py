@@ -168,18 +168,31 @@ async def _without_blocked(
     """계획을 세운 뒤의 변화를 쓰기 직전에 한 번 더 거른다. 잠금은 호출자가 쥐고 있다.
 
     그 사이 별칭 행이 생긴 이름(떼기를 되돌림)은 넣지 않고(``alias_entity_id`` UNIQUE),
+    대표로도 쓰지 않는다. 그 사이 대표가 된 이름도 별칭으로 넣지 않는다 — 읽는 쪽은
+    한 단계만 따라가므로 별칭의 별칭이 생기면 안 된다. 다음 실행이 다시 계산한다.
     뗀 이름이 끊은 상대의 묶음에 다시 붙지 않게 한다.
     """
     if not links:
         return []
+    alias_ids = {link.alias_id for link in links}
+    ends = list(alias_ids | {link.canonical_id for link in links})
     taken = set(
         await session.scalars(
-            select(EntityAlias.alias_entity_id).where(
-                EntityAlias.alias_entity_id.in_([link.alias_id for link in links])
+            select(EntityAlias.alias_entity_id).where(EntityAlias.alias_entity_id.in_(ends))
+        )
+    )
+    heads = set(
+        await session.scalars(
+            select(EntityAlias.canonical_entity_id).where(
+                EntityAlias.canonical_entity_id.in_(list(alias_ids))
             )
         )
     )
-    links = tuple(link for link in links if link.alias_id not in taken)
+    links = tuple(
+        link
+        for link in links
+        if link.alias_id not in taken | heads and link.canonical_id not in taken
+    )
     blocked = await blocked_alias_pairs(session)
     if not blocked:
         return list(links)

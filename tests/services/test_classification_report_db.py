@@ -1210,6 +1210,28 @@ async def test_apply_aliases_skips_a_name_that_got_an_alias_row_after_planning()
         assert await _alias_rows(Session, ns) == rows
 
 
+@pytest.mark.parametrize("side", ["canonical", "alias"])
+async def test_apply_aliases_never_chains_after_a_detach_is_undone(side) -> None:
+    """떼어 둔 사이 세운 계획을 되돌린 뒤에 써도 별칭의 별칭이 생기지 않는다."""
+    from argos.brain import alias_store
+    from argos.brain.entity_aliases import AliasLink
+    from argos.models.entity_alias import AliasRule
+
+    async with _seeded() as (Session, ns):
+        other = await _add_tech(Session, ns, "other")
+        rows = await _alias_rows(Session, ns)
+        report = await _merged(Session, ns.tech, ns.alias)
+        # canonical: other -> alias(되돌리면 다시 별칭), alias: tech(되돌리면 다시 대표) -> other
+        ends = (other, ns.alias) if side == "canonical" else (ns.tech, other)
+        link = AliasLink(*ends, "a", "c", AliasRule.SPACING)
+        plan = alias_store.AliasPlan(added=(link,), removed=(), unchanged=0, held=(), groups=1)
+        await _undo(Session, report)
+        async with Session() as s:
+            assert await alias_store.apply_aliases(s, plan) == 0
+            await s.commit()
+        assert await _alias_rows(Session, ns) == rows
+
+
 async def test_night_description_name_skips_detached_spelling() -> None:
     from sqlalchemy import update
 
