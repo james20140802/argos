@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import uuid
+from dataclasses import replace
 
 import pytest
 
+from argos.brain import tech_classify
 from argos.brain import taxonomy as tx
+from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT
 from argos.brain.tech_classify import (
+    AssignPlan,
     ExistingProfile,
     ScreenSignals,
     TargetInput,
@@ -528,3 +533,173 @@ async def test_preview_skipped_heading_only_promises_no_assignment():
     llm = FakeLLM(describe={"Foo": TECH}, assign={"Foo": ConnectionError("down")})
     plan = await build_plan([target("Foo")], LEAVES, llm, CFG)
     assert "LLM 실패로 건너뜀 1개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):" in plan.preview_lines()
+
+
+# --- 시간 상한 (ARG-357) ----------------------------------------------- #
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+
+class TimedLLM(FakeLLM):
+    """호출마다 시계를 ``cost``초 돌린다. 받은 kwargs를 남긴다."""
+
+    def __init__(self, clock, cost=10.0, **kw):
+        super().__init__(**kw)
+        self.clock, self.cost, self.kwargs = clock, cost, []
+
+    async def query(self, role, prompt, **kw):
+        self.kwargs.append(kw)
+        self.clock.now += self.cost
+        return await super().query(role, prompt, **kw)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(tech_classify, "time", c)
+    return c
+
+
+def _many(n):
+    names = [f"Tool{i}" for i in range(n)]
+    return names, {name: TECH for name in names}, {name: {"leaf_index": 0} for name in names}
+
+
+_EX = ExistingProfile(TechVerdict.TECHNOLOGY, None, "k", "옛 설명", "Old role.", 2)
+
+
+@pytest.mark.asyncio
+async def test_no_deadline_passes_no_timeout(clock):
+    llm = TimedLLM(clock, describe={"Foo": TECH}, assign={"Foo": {"leaf_index": 0}})
+    plan = await build_plan([target("Foo")], LEAVES, llm, CFG)
+    assert plan.deferred == () and plan.deferred_keys == ()
+    assert llm.kwargs == [
+        {"keep_alive": "10m", "num_ctx": CFG.num_ctx, "think": False, "temperature": 0}
+    ] * 2
+
+
+@pytest.mark.asyncio
+async def test_past_deadline_calls_nothing_and_defers(clock):
+    llm = TimedLLM(clock)
+    targets = [target("Foo"), target("AI", common=True), target("Scion", sentences=1)]
+    plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now - 1)
+    assert llm.calls == [] and plan.llm_calls == 0
+    assert plan.is_empty and plan.skipped == ()
+    assert plan.deferred == ("Foo", "AI", "Scion")
+    assert plan.deferred_keys == ("foo", "ai", "scion")
+
+
+@pytest.mark.asyncio
+async def test_reused_profile_is_not_deferred_at_the_describe_stage(clock):
+    llm = TimedLLM(clock)
+    ambiguous = replace(_EX, verdict=TechVerdict.INSUFFICIENT, ambiguous=True)
+    t = target("Foo", existing=ambiguous, needs=False)
+    plan = await build_plan([t], LEAVES, llm, CFG, deadline=clock.now - 1)
+    assert plan.deferred == () and llm.calls == []
+    assert [a.key for a in plan.assignments] == ["foo"]
+
+
+@pytest.mark.asyncio
+async def test_describing_stops_at_the_midpoint_so_described_names_get_assigned(clock):
+    names, describe, assign = _many(10)
+    llm = TimedLLM(clock, describe=describe, assign=assign)
+    plan = await build_plan(
+        [target(n) for n in names], LEAVES, llm, CFG, deadline=clock.now + 100
+    )
+    assert [c for c in llm.calls if c[0] == "describe"] == [("describe", n) for n in names[:5]]
+    assert [a.display for a in plan.assignments] == names[:5]
+    assert [p.display for p in plan.profiles] == names[:5]  # 설명 못 한 이름은 프로필도 없다
+    assert plan.deferred == tuple(names[5:]) and plan.skipped == ()
+
+
+@pytest.mark.asyncio
+async def test_unassigned_names_past_the_deadline_wait_without_failing(clock):
+    class SlowAssign(TimedLLM):
+        async def query(self, role, prompt, **kw):
+            self.cost = 1 if prompt.startswith("Below are sentences") else 100
+            return await super().query(role, prompt, **kw)
+
+    llm = SlowAssign(
+        clock, describe={"First": TECH, "New": TECH, "Old": TECH},
+        assign={"First": {"leaf_index": 0}},
+    )
+    targets = [target("First"), target("New"), target("Old", existing=_EX)]
+    plan = await build_plan(
+        targets, LEAVES, llm, CFG, current={"old": CODING.path}, deadline=clock.now + 60
+    )
+    assert [a.key for a in plan.assignments] == ["first"]
+    assert plan.deferred == ("New", "Old") and plan.deferred_keys == ("new", "old")
+    assert plan.skipped == () and plan.skipped_keys == ()
+    # 새 이름은 설명을 저장하고, 배정이 있는 다시 설명한 이름은 버려 다음에 다시 고른다.
+    assert [p.key for p in plan.profiles] == ["first", "new"]
+
+
+@pytest.mark.asyncio
+async def test_round_two_not_made_in_time_keeps_round_one(clock):
+    llm = TimedLLM(
+        clock, describe={"Codex": TECH, "Cursor": TECH},
+        assign={"Codex": {"leaf_index": 0}, "Cursor": {"leaf_index": 0}},
+    )
+    targets = [target("Codex", neighbors=[Neighbor("cursor", 3, ())]), target("Cursor")]
+    plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now + 40)
+    assert len(llm.calls) == 4  # 설명 2 + 라운드1 2, 라운드2는 시간 없음
+    assert plan.deferred == () and plan.skipped == ()
+    assert [a.evidence["round"] for a in plan.assignments] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_round_one_failure_stays_a_failure_when_retry_is_out_of_time(clock):
+    llm = TimedLLM(
+        clock, describe={"Codex": TECH, "Cursor": TECH},
+        assign={"Codex": ConnectionError("down"), "Cursor": {"leaf_index": 0}},
+    )
+    targets = [target("Codex", neighbors=[Neighbor("cursor", 3, ())]), target("Cursor")]
+    plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now + 40)
+    assert plan.skipped == (("Codex", "assign"),) and plan.deferred == ()
+
+
+@pytest.mark.asyncio
+async def test_call_timeout_is_capped_by_the_time_left(clock):
+    llm = TimedLLM(clock, describe={"Foo": TECH}, assign={"Foo": {"leaf_index": 0}})
+    await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 100)
+    assert [kw["timeout"] for kw in llm.kwargs] == [100, 90]
+    llm.kwargs.clear()
+    await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 10_000)
+    assert [kw["timeout"] for kw in llm.kwargs] == [LARGE_MODEL_TIMEOUT] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["describe", "assign"])
+async def test_call_cut_short_by_the_deadline_is_deferred_not_failed(clock, stage):
+    answers = {"describe": {"Foo": TECH}, "assign": {"Foo": {"leaf_index": 0}}}
+    answers[stage] = {"Foo": TimeoutError()}
+
+    class Cut(TimedLLM):
+        async def query(self, role, prompt, **kw):
+            is_stage = prompt.startswith("Below are sentences") == (stage == "describe")
+            self.cost = kw["timeout"] if is_stage else 1
+            return await super().query(role, prompt, **kw)
+
+    llm = Cut(clock, **answers)
+    plan = await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 100)
+    assert plan.deferred == ("Foo",) and plan.skipped == ()
+    assert plan.llm_calls == (1 if stage == "describe" else 2)
+
+
+@pytest.mark.asyncio
+async def test_call_that_fails_with_time_left_is_still_skipped(clock):
+    llm = TimedLLM(clock, describe={"Foo": ConnectionError("down")})
+    plan = await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 100)
+    assert plan.skipped == (("Foo", "describe"),) and plan.deferred == ()
+
+
+def test_preview_lists_deferred_names():
+    plan = AssignPlan(run_id=uuid.uuid4(), deferred=("A", "B", "C"), deferred_keys=("a", "b", "c"))
+    lines = plan.preview_lines(sample=2)
+    head = "시간 상한으로 이번에 다루지 못한 이름 3개 (실패가 아님 — 다음 실행에서 이어서):"
+    assert lines[lines.index(head) + 1 :] == ["  - A", "  - B"]
+    assert not any("시간 상한" in x for x in AssignPlan(run_id=uuid.uuid4()).preview_lines())

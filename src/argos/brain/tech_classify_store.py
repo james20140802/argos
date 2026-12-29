@@ -189,6 +189,23 @@ def target_group(row: NameRow, describe: bool) -> TargetGroup:
     return TargetGroup.REASSIGN
 
 
+def spread_refine(targets: Sequence[tuple[NameRow, bool]]) -> list[tuple[NameRow, bool]]:
+    """다시 설명할 이름을 새 이름·배정만 할 이름 사이에 비율대로 섞는다. 각 쪽 순서는 그대로다.
+
+    시간 상한으로 하루 배치가 중간에 끊겨도 다시 설명 몫이 통째로 빠지지 않게 한다.
+    """
+    fresh: list[tuple[NameRow, bool]] = []
+    refine: list[tuple[NameRow, bool]] = []
+    for rd in targets:
+        (refine if target_group(*rd) == TargetGroup.REFINE else fresh).append(rd)
+    placed = [
+        ((i + 0.5) / len(side), order, rd)
+        for order, side in enumerate((fresh, refine))
+        for i, rd in enumerate(side)
+    ]
+    return [rd for _pos, _order, rd in sorted(placed, key=lambda p: p[:2])]
+
+
 def count_groups(targets: Iterable[tuple[NameRow, bool]]) -> Counter[TargetGroup]:
     return Counter(target_group(row, describe) for row, describe in targets)
 

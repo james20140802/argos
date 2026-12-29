@@ -16,10 +16,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
+from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT
 from argos.brain.taxonomy import Tree, iter_branches
 from argos.brain.taxonomy_draft import _THINK_RE, _parse_json
 from argos.brain.tech_evidence import Neighbor
@@ -243,6 +245,9 @@ class AssignPlan:
     # 다시 설명한 결과가 부족해 기존 설명·갈래를 유지한 이름.
     kept: tuple[tuple[str, str], ...] = ()  # (display, 이유)
     skipped_keys: tuple[str, ...] = ()  # ``skipped``에 든 이름의 키
+    # 시간 상한에 걸려 이번에 다루지 못한 이름. 실패가 아니라 대기다.
+    deferred: tuple[str, ...] = ()  # display
+    deferred_keys: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -294,6 +299,13 @@ class AssignPlan:
             )
             for display, stage in cut(list(self.skipped)):
                 lines.append(f"  - {display} ({'설명' if stage == 'describe' else '배정'} 단계)")
+        if self.deferred:
+            lines.append(
+                f"시간 상한으로 이번에 다루지 못한 이름 {len(self.deferred)}개 "
+                "(실패가 아님 — 다음 실행에서 이어서):"
+            )
+            for display in cut(list(self.deferred)):
+                lines.append(f"  - {display}")
         return lines
 
 
@@ -441,15 +453,36 @@ def parse_leaf_index(raw: str, n_leaves: int) -> tuple[int | None, str, bool]:
     return (idx if 0 <= idx < n_leaves else None), reason, True
 
 
-async def _query(llm: Any, prompt: str, cfg: TaxonomyConfig) -> str:
-    return await llm.query(
-        "large",
-        prompt,
-        keep_alive="10m",
-        num_ctx=cfg.num_ctx,
-        think=False,
-        temperature=0,
-    )
+class _Deferred(Exception):
+    """시간 상한 때문에 답을 받지 못함(실패 아님). ``calls``: 실제로 부른 횟수."""
+
+    def __init__(self, calls: int) -> None:
+        super().__init__(calls)
+        self.calls = calls
+
+
+async def _query(llm: Any, prompt: str, cfg: TaxonomyConfig, deadline: float | None) -> str:
+    limits: dict[str, float] = {}
+    if deadline is not None:
+        left = deadline - time.time()
+        if left <= 0:
+            raise _Deferred(0)
+        limits["timeout"] = min(LARGE_MODEL_TIMEOUT, left)
+    try:
+        return await llm.query(
+            "large",
+            prompt,
+            keep_alive="10m",
+            num_ctx=cfg.num_ctx,
+            think=False,
+            temperature=0,
+            **limits,
+        )
+    except Exception as exc:
+        # 상한이 타임아웃을 줄여서 끊긴 호출은 실패로 세지 않는다.
+        if deadline is not None and time.time() >= deadline:
+            raise _Deferred(1) from exc
+        raise
 
 
 async def build_plan(
@@ -461,11 +494,16 @@ async def build_plan(
     current: Mapping[str, str | None] | None = None,
     model_name: str | None = None,
     run_id: uuid.UUID | None = None,
+    deadline: float | None = None,
 ) -> AssignPlan:
     """대상들의 판정·설명·배정 계획. LLM은 한 번에 하나씩 부른다(순차).
 
     ``current``는 DB에 이미 있는 배정(대표 키 -> 갈래 경로)이다. 이웃 증거가
     "그 이웃이 지금 어느 갈래인가"를 말하려고 쓴다.
+
+    ``deadline``(epoch 초)이 있으면 그때 멈춘다. 설명만 하다 시간을 다 쓰지 않도록 설명은
+    시작과 상한의 중간에서 그친다. 다루지 못한 이름은 ``deferred``로 돌려준다. 벽시계를
+    쓴다 — macOS의 monotonic 시계는 잠자기 중에 멈춘다.
     """
     cur: dict[str, str | None] = dict(current or {})
     calls = 0
@@ -479,6 +517,12 @@ async def build_plan(
     skipped: list[tuple[str, str]] = []
     skipped_keys: list[str] = []
     kept: list[tuple[str, str]] = []
+    deferred: list[str] = []
+    deferred_keys: list[str] = []
+    describe_until = None
+    if deadline is not None:
+        start = time.time()
+        describe_until = start + (deadline - start) / 2
     described: list[tuple[TargetInput, ProfileWrite, bool]] = []
     for t in targets:
         if not t.needs_describe and t.existing is not None:
@@ -491,7 +535,15 @@ async def build_plan(
             )
             described.append((t, prof, False))
         else:
-            got, used_llm = await _describe(t, llm, cfg, model_name)
+            try:
+                if describe_until is not None and time.time() >= describe_until:
+                    raise _Deferred(0)
+                got, used_llm = await _describe(t, llm, cfg, model_name, deadline)
+            except _Deferred as cut_off:
+                calls += cut_off.calls
+                deferred.append(t.display)
+                deferred_keys.append(t.key)
+                continue
             calls += used_llm
             if got is None:
                 # 인프라 실패: 프로필·배정을 쓰지 않는다. 기존 행(설명·described_doc_count)은
@@ -544,17 +596,25 @@ async def build_plan(
     # --- 배정 (라운드 1: 전부, 라운드 2+: 이웃 갈래가 바뀐 이름만)
     results: dict[str, AssignmentWrite] = {}
     pending = list(to_assign)
+    failed: set[str] = set()
     for round_no in range(1, cfg.assign_rounds + 1):
         if not pending or not leaves:
             break
         changed: set[str] = set()
         new_cur: dict[str, str | None] = {}
         for t, prof in pending:
-            write, used = await _assign_one(t, prof, leaves, llm, cfg, cur, round_no)
+            try:
+                write, used = await _assign_one(
+                    t, prof, leaves, llm, cfg, cur, round_no, deadline
+                )
+            except _Deferred as cut_off:
+                calls += cut_off.calls
+                continue
             calls += used
             if write is None:
                 # 인프라 실패: 앞 라운드 결과가 있으면 그것을 두고, 없으면 배정을 쓰지 않는다
                 # (기존 Auto 배정을 미분류로 덮어쓰지 않는다 — 아래에서 skipped로 보고).
+                failed.add(t.key)
                 continue
             results[t.key] = write
             new_cur[t.key] = write.leaf_path
@@ -577,8 +637,12 @@ async def build_plan(
     retry: set[str] = set()
     for t, _p in to_assign:
         if t.key not in results:
-            skipped.append((t.display, "assign"))
-            skipped_keys.append(t.key)
+            if t.key in failed:
+                skipped.append((t.display, "assign"))
+                skipped_keys.append(t.key)
+            else:  # 한 번도 답을 못 받았고 실패도 없었다 = 시간이 없었다
+                deferred.append(t.display)
+                deferred_keys.append(t.key)
             # 다시 설명했는데 갈래를 못 정했고 기존 배정 행이 있으면, 새 설명(문서 수 포함)만
             # 저장할 경우 다시 고르지 않는다. 설명도 버려 다음 실행에서 다시 시도한다.
             if t.needs_describe and t.existing is not None and t.key in (current or {}):
@@ -595,6 +659,8 @@ async def build_plan(
         llm_calls=calls,
         kept=tuple(kept),
         skipped_keys=tuple(skipped_keys),
+        deferred=tuple(deferred),
+        deferred_keys=tuple(deferred_keys),
     )
 
 
@@ -616,7 +682,11 @@ def _keep_existing(got: ProfileWrite, ex: ExistingProfile) -> ProfileWrite:
 
 
 async def _describe(
-    t: TargetInput, llm: Any, cfg: TaxonomyConfig, model_name: str | None
+    t: TargetInput,
+    llm: Any,
+    cfg: TaxonomyConfig,
+    model_name: str | None,
+    deadline: float | None,
 ) -> tuple[ProfileWrite | None, int]:
     """(프로필 | None=LLM 인프라 실패, LLM 호출 수). 문장 부족·LLM의 enough=false는
     정상 Insufficient로 프로필을 만든다. 연결 오류·타임아웃·읽을 수 없는 응답은 None."""
@@ -636,7 +706,9 @@ async def _describe(
     if ratio is not None and ratio > cfg.generic_lowercase_ratio:
         prompt += LOWERCASE_HINT.format(name=t.display)
     try:
-        raw = await _query(llm, prompt, cfg)
+        raw = await _query(llm, prompt, cfg, deadline)
+    except _Deferred:
+        raise
     except Exception as exc:  # noqa: BLE001 — 한 이름 실패가 배치 전체를 막지 않게
         logger.warning("taxonomy assign: describe %s failed: %r", t.display, exc)
         return None, 1
@@ -717,6 +789,7 @@ async def _assign_one(
     cfg: TaxonomyConfig,
     cur: Mapping[str, str | None],
     round_no: int,
+    deadline: float | None,
 ) -> tuple[AssignmentWrite | None, int]:
     """(배정 | None=LLM 인프라 실패, 호출 수). -1(맞는 갈래 없음)은 정상 미분류다."""
     one_liner = prof.role_en or prof.description or "(not enough source sentences)"
@@ -728,7 +801,9 @@ async def _assign_one(
         leaves="\n".join(f"{lf.index}. {lf.top} > {lf.name}: {lf.description}" for lf in leaves),
     )
     try:
-        raw = await _query(llm, prompt, cfg)
+        raw = await _query(llm, prompt, cfg, deadline)
+    except _Deferred:
+        raise
     except Exception as exc:  # noqa: BLE001 — 한 이름 실패가 배치 전체를 막지 않게
         logger.warning("taxonomy assign: assign %s failed: %r", t.display, exc)
         return None, 1

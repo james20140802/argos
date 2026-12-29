@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from argos.brain import taxonomy as tx
 from argos.brain import taxonomy_store
 from argos.brain.taxonomy import Tree
+from argos.config import TaxonomyConfig
 from argos.database import AsyncSessionLocal
 
 EXIT_OK = 0
@@ -349,7 +351,22 @@ def _size_counts(current: dict[str, str | None], plan, inputs) -> dict[str, int]
     return counts
 
 
-async def _make_plan(tree: Tree, inputs, current):
+def _batch_deadline(now: datetime, cfg: TaxonomyConfig, run_time: str) -> datetime:
+    """하루 배치를 멈출 때(로컬 시각): 시간 상한과 다음 수집 직전 중 이른 쪽."""
+    from argos.scheduler import _parse_hhmm
+
+    cap = now + timedelta(minutes=cfg.max_run_minutes)
+    try:
+        hour, minute = _parse_hhmm(run_time)
+    except ValueError:
+        return cap
+    next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if next_run <= now:
+        next_run += timedelta(days=1)
+    return min(cap, next_run - timedelta(minutes=cfg.stop_before_run_minutes))
+
+
+async def _make_plan(tree: Tree, inputs, current, deadline: float | None = None):
     """LLM 배정 계획. 다른 모델을 먼저 내리고 끝에 배정 모델도 내린다(한 번에 한 LLM)."""
     from argos.brain.llm_client import get_taxonomy_llm_client
     from argos.brain.taxonomy_draft import _unload_resident_models
@@ -361,7 +378,8 @@ async def _make_plan(tree: Tree, inputs, current):
     await _unload_resident_models()
     try:
         return await build_plan(
-            inputs, leaves_of(tree), llm, cfg, current=current, model_name=cfg.model
+            inputs, leaves_of(tree), llm, cfg, current=current, model_name=cfg.model,
+            deadline=deadline,
         )
     finally:
         try:
@@ -391,27 +409,40 @@ async def _collect_inputs(session, selected, rows):
             await external.aclose()
 
 
-def _group_counts(counts) -> str:
-    """"새 이름 A개 · 배정만 B개 · 다시 설명 C개[ · 다시 배정 D개]"."""
+def _group_counts(counts, after=None) -> str:
+    """"새 이름 A개 · 배정만 B개 · 다시 설명 C개[ · 다시 배정 D개]".
+
+    ``after``가 있으면 "A → A′개"처럼 전 → 후로 쓴다.
+    """
     from argos.brain.tech_classify_store import TargetGroup
 
-    text = (
-        f"새 이름 {counts[TargetGroup.NEW]}개 · 배정만 {counts[TargetGroup.UNASSIGNED]}개"
-        f" · 다시 설명 {counts[TargetGroup.REFINE]}개"
-    )
+    def part(label: str, group: TargetGroup) -> str:
+        change = "" if after is None else f" → {after[group]}"
+        return f"{label} {counts[group]}{change}개"
+
+    parts = [
+        part("새 이름", TargetGroup.NEW),
+        part("배정만", TargetGroup.UNASSIGNED),
+        part("다시 설명", TargetGroup.REFINE),
+    ]
     if counts[TargetGroup.REASSIGN]:
-        text += f" · 다시 배정 {counts[TargetGroup.REASSIGN]}개"
-    return text
+        parts.append(part("다시 배정", TargetGroup.REASSIGN))
+    return " · ".join(parts)
 
 
-def _print_counts(processed, waiting_rows, *, planned: bool) -> None:
-    """처리 개수와, 모드와 상관없이 전체 이름에서 센 남은 대기."""
+def _waiting(rows):
+    """모드와 상관없이 전체 이름에서 센, 하루 배치가 다룰 이름 수."""
     from argos.brain import tech_classify_store as store
     from argos.config import settings
 
-    waiting = store.count_groups(store.select_targets(waiting_rows, settings.user.taxonomy))
+    return store.count_groups(store.select_targets(rows, settings.user.taxonomy))
+
+
+def _print_counts(processed, rows, after_rows, *, planned: bool) -> None:
+    """처리 개수와 남은 대기(기록 전 → 후)."""
     print(f"{'처리 예정' if planned else '처리'}: {_group_counts(processed)}")
-    print(f"{'기록하면 남을 대기' if planned else '남은 대기'}: {_group_counts(waiting)}")
+    label = "기록하면 남을 대기" if planned else "남은 대기"
+    print(f"{label}: {_group_counts(_waiting(rows), _waiting(after_rows))}")
 
 
 async def _assign(args: argparse.Namespace) -> int:
@@ -420,6 +451,12 @@ async def _assign(args: argparse.Namespace) -> int:
     from argos.config import settings
 
     cfg = settings.user.taxonomy
+    # 시간 상한은 하루 배치에만 있다. 대상 모으기에 쓴 시간도 상한에 든다.
+    daily = not (args.all or args.name or args.names_from is not None)
+    deadline = (
+        _batch_deadline(datetime.now(), cfg, settings.user.run.time).timestamp()
+        if daily else None
+    )
     async with AsyncSessionLocal() as session:
         if not await store.tables_exist(session):
             print(_NO_TABLES)
@@ -450,14 +487,16 @@ async def _assign(args: argparse.Namespace) -> int:
         else:
             limit = args.limit or (None if args.all else cfg.max_per_run)
             selected = store.select_targets(rows, cfg, all_names=args.all, limit=limit)
+            if daily:
+                selected = store.spread_refine(selected)
         if not selected:
             print("새로 배정할 기술 없음")
-            _print_counts(store.count_groups(()), rows, planned=args.dry_run)
+            _print_counts(store.count_groups(()), rows, rows, planned=args.dry_run)
             return EXIT_OK
         print(f"대상 이름 {len(selected)}개 — 설명·배정 계산 중 (LLM, 한 번에 하나)…")
         inputs = await _collect_inputs(session, selected, rows)
         current = await store.current_assignments(session, tree)
-        plan = await _make_plan(tree, inputs, current)
+        plan = await _make_plan(tree, inputs, current, deadline)
 
         for line in plan.preview_lines(sample=args.sample):
             print(line)
@@ -466,27 +505,26 @@ async def _assign(args: argparse.Namespace) -> int:
         print(f"(LLM 호출 {plan.llm_calls}회)")
         if plan.is_empty:
             print("변경 없음")
-            _print_counts(store.count_groups(()), rows, planned=args.dry_run)
+            _print_counts(store.count_groups(()), rows, rows, planned=args.dry_run)
             return EXIT_OK
-        skipped = set(plan.skipped_keys)
-        processed = store.count_groups((r, d) for r, d in selected if r.key not in skipped)
+        undone = {*plan.skipped_keys, *plan.deferred_keys}
+        processed = store.count_groups((r, d) for r, d in selected if r.key not in undone)
         after = store.rows_after(rows, plan)
         if args.dry_run:
-            _print_counts(processed, after, planned=True)
+            _print_counts(processed, rows, after, planned=True)
             print("--dry-run: DB에는 아무것도 쓰지 않았습니다.")
             return EXIT_OK
         if not args.yes:
-            _print_counts(processed, after, planned=True)
+            _print_counts(processed, rows, after, planned=True)
             reply = input("이대로 기록할까요? [y/N] ").strip().lower()
             if reply not in ("y", "yes"):
                 print("취소되었습니다.")
-                waiting = store.count_groups(store.select_targets(rows, cfg))
-                print(f"남은 대기: {_group_counts(waiting)}")
+                print(f"남은 대기: {_group_counts(_waiting(rows))}")
                 return EXIT_GENERIC
         n = await store.write_plan(session, plan)
         await session.commit()
     print(f"✅ 배정을 기록했습니다 ({n}행, run {plan.run_id}).")
-    _print_counts(processed, after, planned=False)
+    _print_counts(processed, rows, after, planned=False)
     return EXIT_OK
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,10 @@ from argos.brain.tech_classify import (
     ExistingProfile,
     ProfileWrite,
     TargetInput,
+    build_plan,
+    leaves_of,
 )
+from argos.config import TaxonomyConfig, settings
 from argos.models.role_assignment import AssignmentSource
 from argos.models.technology_profile import TechVerdict
 
@@ -108,12 +112,14 @@ def env(monkeypatch):
         return real_select(rows, cfg, all_names=all_names, limit=limit)
 
     async def collect(_s, selected, rows):
+        state["collected"] = [r.entity_id for r, _d in selected]
         return [TargetInput("e1", "claude code", "Claude Code", 3, (), None)]
 
     async def current(_s, tree):
         return {}
 
-    async def make_plan(tree, inputs, cur):
+    async def make_plan(tree, inputs, cur, deadline=None):
+        state["deadline"] = deadline
         state["made"] = state.get("made", 0) + 1
         return state["plan"]
 
@@ -168,7 +174,7 @@ def test_assign_yes_for_scheduler_and_all_flag(env, capsys):
     assert run("assign", "--yes", "--all") == 0
     assert env.pop("select") == (True, None)  # 소급은 회당 상한 없음
     assert run("assign", "--yes") == 0
-    assert env["select"] == (False, 40)
+    assert env["select"] == (False, 200)
 
 
 def test_assign_only_named_or_truth_file_names(env, capsys, monkeypatch):
@@ -196,8 +202,10 @@ def test_assign_only_named_or_truth_file_names(env, capsys, monkeypatch):
 
 BEFORE = "새 이름 2개 · 배정만 1개 · 다시 설명 1개"
 # 계획(_plan)은 e1·e2를 배정한다 — e3·e4가 남는다.
-AFTER = "새 이름 0개 · 배정만 1개 · 다시 설명 1개"
+AFTER = "새 이름 2 → 0개 · 배정만 1 → 1개 · 다시 설명 1 → 1개"
+SAME = "새 이름 2 → 2개 · 배정만 1 → 1개 · 다시 설명 1 → 1개"
 ZERO = "새 이름 0개 · 배정만 0개 · 다시 설명 0개"
+NONE_WAITING = "새 이름 0 → 0개 · 배정만 0 → 0개 · 다시 설명 0 → 0개"
 
 
 def _counts(out):
@@ -221,7 +229,7 @@ def test_assign_yes_reports_processed_and_waiting(env, capsys):
     assert run("assign", "--yes") == 0
     assert _counts(capsys.readouterr().out) == [
         "처리: 새 이름 2개 · 배정만 1개 · 다시 설명 0개",
-        "남은 대기: 새 이름 0개 · 배정만 0개 · 다시 설명 1개",
+        "남은 대기: 새 이름 2 → 0개 · 배정만 1 → 0개 · 다시 설명 1 → 1개",
     ]
 
 
@@ -232,7 +240,7 @@ def test_assign_waiting_counts_cover_all_rows_beyond_the_limit(env, capsys):
     assert run("assign", "--yes", "--limit", "1") == 0
     assert _counts(capsys.readouterr().out) == [
         "처리: 새 이름 1개 · 배정만 0개 · 다시 설명 0개",
-        "남은 대기: 새 이름 1개 · 배정만 1개 · 다시 설명 1개",
+        "남은 대기: 새 이름 2 → 1개 · 배정만 1 → 1개 · 다시 설명 1 → 1개",
     ]
 
 
@@ -273,7 +281,7 @@ def test_assign_all_shows_reassigned_count(env, capsys):
 
 @pytest.mark.parametrize(
     "rows, message, waiting",
-    [([], "새로 배정할 기술 없음", ZERO), (None, "변경 없음", BEFORE)],
+    [([], "새로 배정할 기술 없음", NONE_WAITING), (None, "변경 없음", SAME)],
 )
 def test_assign_with_nothing_to_write_still_reports(env, capsys, rows, message, waiting):
     if rows is None:
@@ -362,3 +370,82 @@ def test_why_names_the_meanings_of_an_ambiguous_name(env, capsys, monkeypatch):
         "갈래: 미분류 (MultipleMeanings — 뜻이 여러 개라 하나로 정할 수 없음: "
         "monitoring tool / GPU supercluster)"
     ) in capsys.readouterr().out
+
+
+def test_taxonomy_batch_limit_defaults():
+    cfg = TaxonomyConfig()
+    assert (cfg.max_per_run, cfg.max_run_minutes, cfg.stop_before_run_minutes) == (200, 60, 15)
+
+
+@pytest.mark.parametrize(
+    "now, run_time, want",
+    [
+        ((4, 30), "06:00", (30, 5, 30)),  # 60분 상한이 먼저
+        ((5, 0), "06:00", (30, 5, 45)),  # 수집 여유가 먼저
+        ((5, 50), "06:00", (30, 5, 45)),  # 이미 지남 -> 아무것도 시도하지 않는다
+        ((6, 0), "06:00", (30, 7, 0)),  # 다음 수집은 내일
+        ((14, 0), "06:00", (30, 15, 0)),
+        ((23, 50), "00:30", (31, 0, 15)),
+        ((5, 50), "6시", (30, 6, 50)),  # 읽을 수 없는 수집 시각 -> 시간 상한만
+    ],
+)
+def test_batch_deadline(now, run_time, want):
+    got = taxonomy_cli._batch_deadline(datetime(2026, 12, 30, *now), TaxonomyConfig(), run_time)
+    assert got == datetime(2026, 12, *want)
+
+
+def test_assign_daily_passes_a_deadline_but_all_and_names_do_not(env, monkeypatch):
+    stop = datetime(2026, 12, 30, 5, 30)
+    seen = []
+
+    def batch_deadline(now, cfg, run_time):
+        seen.append(run_time)
+        return stop
+
+    async def resolve(_s, name):
+        return ("e2", "e2", "E2")
+
+    monkeypatch.setattr(taxonomy_cli, "_batch_deadline", batch_deadline)
+    monkeypatch.setattr(store, "resolve_canonical", resolve)
+    assert run("assign", "--yes") == 0
+    assert env["deadline"] == stop.timestamp() and seen == [settings.user.run.time]
+    truth = ROOT / "evals" / "taxonomy_truth_arg313.json"
+    for extra in (["--all"], ["--name", "e2"], ["--names-from", str(truth)]):
+        env["deadline"] = "unset"
+        assert run("assign", "--yes", *extra) == 0
+        assert env["deadline"] is None, extra
+    assert len(seen) == 1
+
+
+def test_assign_daily_spreads_redescribes_between_new_names(env):
+    assert run("assign", "--dry-run") == 0
+    assert env["collected"] == ["e1", "e2", "e3", "e4"]
+    assert run("assign", "--dry-run", "--all") == 0
+    assert env["collected"] == ["e3", "e1", "e2", "e4"]
+
+
+def test_assign_deferred_names_are_not_processed_and_keep_waiting(env, capsys):
+    env["plan"] = replace(_plan(), deferred=("E3", "E4"), deferred_keys=("e3", "e4"))
+    assert run("assign", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "시간 상한으로 이번에 다루지 못한 이름 2개" in out
+    assert _counts(out) == [
+        "처리: 새 이름 2개 · 배정만 0개 · 다시 설명 0개", f"남은 대기: {AFTER}",
+    ]
+
+
+def test_assign_past_the_deadline_writes_nothing_and_reports(env, capsys, monkeypatch):
+    async def make_plan(tree, inputs, cur, deadline=None):
+        return await build_plan(
+            inputs, leaves_of(tree), None, TaxonomyConfig(), current=cur, deadline=deadline
+        )
+
+    monkeypatch.setattr(taxonomy_cli, "_make_plan", make_plan)
+    monkeypatch.setattr(
+        taxonomy_cli, "_batch_deadline", lambda *_a: datetime(2000, 1, 1)
+    )
+    assert run("assign", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "변경 없음" in out and "(LLM 호출 0회)" in out
+    assert _counts(out) == [f"처리: {ZERO}", f"남은 대기: {SAME}"]
+    assert env["written"] == [] and env["session"].commits == 0

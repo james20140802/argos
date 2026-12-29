@@ -240,7 +240,11 @@ class TaxonomyConfig(BaseModel):
     assign_time: str = "04:30"  # run/brief/correction과 겹치면 schedule install이 거부
     min_documents: int = Field(default=2, ge=1)  # 이보다 적은 문서에 나온 이름은 대상 아님
     # 하루 배치가 한 번에 설명·배정할 이름 수. new_name_share만큼은 새 이름·배정만 할 이름 몫.
-    max_per_run: int = Field(default=40, ge=1)
+    max_per_run: int = Field(default=200, ge=1)
+    # 하루 배치의 시간 상한: 시작 후 max_run_minutes, 또는 다음 수집(run.time)의
+    # stop_before_run_minutes 전 중 이른 때에 멈춘다(--all·--name은 상한 없음).
+    max_run_minutes: int = Field(default=60, ge=1)
+    stop_before_run_minutes: int = Field(default=15, ge=0)
     # 그 몫의 비율. 한쪽이 모자라면 남는 자리는 다른 쪽이 쓴다(0보다 크면 최소 1자리).
     new_name_share: float = Field(default=0.8, ge=0.0, le=1.0)
     min_sentences: int = Field(default=3, ge=1)  # 설명에 쓸 문장이 이보다 적으면 Insufficient

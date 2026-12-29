@@ -324,7 +324,7 @@ async def test_eval_prints_totals_and_changes_nothing(monkeypatch, capsys):
                         return f'{{"leaf_index": {head}, "reason": "r"}}'
                 return '{"is_technology": true, "enough": true, "one_liner": "x"}'
 
-        async def fake_query(llm, prompt, cfg):
+        async def fake_query(llm, prompt, cfg, deadline=None):
             return await llm.query(prompt)
 
         async def load(s):

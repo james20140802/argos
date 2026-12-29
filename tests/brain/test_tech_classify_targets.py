@@ -19,6 +19,7 @@ from argos.brain.tech_classify_store import (
     needs_refine,
     rows_after,
     select_targets,
+    spread_refine,
     target_group,
 )
 from argos.config import TaxonomyConfig
@@ -220,3 +221,27 @@ def test_detached_name_leads_the_new_name_share_and_settles_after_writing():
     assert [r.key for r, _d in select_targets(rows, CFG, limit=2)] == ["d", "new00"]
     after = _after([detached], profiles=(_profile("d"),), assignments=(_assignment("d"),))
     assert _pending(after) == {}
+
+
+def _fresh(n):
+    return [(r, True) for r in _new(n)]
+
+
+def _again(n):
+    return [(r, True) for r in _refine(n)]
+
+
+def test_spread_refine_mixes_redescribes_in_proportion():
+    targets = [*_fresh(160), *_again(40)]
+    got = spread_refine(targets)
+    assert [r.key for r, _d in got if r.profile is None] == [f"new{i:02d}" for i in range(160)]
+    assert [r.key for r, _d in got if r.profile is not None] == [f"ref{i:02d}" for i in range(40)]
+    assert len(got) == 200 and got[0][0].key == "new00"
+    for k in range(10, 201):
+        refine = sum(target_group(*rd) == TargetGroup.REFINE for rd in got[:k])
+        assert abs(refine - k * 40 / 200) <= 1, k
+
+
+@pytest.mark.parametrize("targets", [_fresh(3), _again(3), []], ids=["new", "refine", "empty"])
+def test_spread_refine_leaves_one_sided_lists_alone(targets):
+    assert spread_refine(targets) == targets
