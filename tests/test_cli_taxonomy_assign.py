@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-import contextlib
+import asyncio
 import uuid
 from dataclasses import replace
 from datetime import datetime
@@ -523,8 +523,8 @@ def test_assign_does_not_record_when_writing_fails(env, monkeypatch):
 
     _skip_e3(env)
     monkeypatch.setattr(store, "write_plan", write_plan)
-    with contextlib.suppress(RuntimeError):
-        assert run("assign", "--yes") != 0
+    with pytest.raises(RuntimeError, match="db down"):
+        run("assign", "--yes")
     assert not assign_memory.default_path().exists()
 
 
@@ -533,3 +533,45 @@ def test_assign_with_an_unreadable_memory_path_still_writes(env):
     assign_memory.default_path().mkdir()
     assert run("assign", "--yes") == 0
     assert len(env["written"]) == 1 and env["session"].commits == 1
+
+
+@pytest.mark.parametrize("argv, reply", [(("--dry-run",), None), ((), "n")])
+def test_assign_preview_hides_a_streak_of_another_failure(env, capsys, monkeypatch, argv, reply):
+    _skip_e3(env)
+    env["plan"] = replace(env["plan"], failures=(_fail("e3", reason="Timeout"),))
+    assign_memory.save({"e3": assign_memory.Streak("E3", "describe", "Unreadable", 2)})
+    monkeypatch.setattr("builtins.input", lambda _p: reply)
+    run("assign", *argv)
+    assert _streaks(capsys.readouterr().out) == []
+
+
+def test_make_plan_forwards_the_deadline(monkeypatch):
+    from argos.brain import llm_client, taxonomy_draft, tech_classify
+
+    seen = {}
+
+    class Llm:
+        async def unload(self, _role):
+            pass
+
+    async def unload_resident():
+        pass
+
+    async def fake_build_plan(*_a, **kw):
+        seen.update(kw)
+        return "plan"
+
+    monkeypatch.setattr(llm_client, "get_taxonomy_llm_client", Llm)
+    monkeypatch.setattr(taxonomy_draft, "_unload_resident_models", unload_resident)
+    monkeypatch.setattr(tech_classify, "build_plan", fake_build_plan)
+    got = asyncio.run(taxonomy_cli._make_plan(tx.SPIKE_SEED, [], {}, 123.0))
+    assert got == "plan" and seen["deadline"] == 123.0
+
+
+def test_assign_limit_help_mentions_the_time_limit(capsys):
+    with pytest.raises(SystemExit):
+        run("assign", "--help")
+    out = capsys.readouterr().out
+    # argparse 줄바꿈은 공백 없는 낱말도 자를 수 있어 공백을 모두 지우고 본다.
+    text = "".join(out.split())
+    assert "taxonomy.max_run_minutes" in text and "run.time" in text

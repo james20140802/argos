@@ -139,7 +139,8 @@ def register(sub: argparse._SubParsersAction, common: argparse.ArgumentParser) -
     asg.add_argument(
         "--limit", type=_positive_int, default=None, metavar="N",
         help="이번에 볼 이름 수 (기본: taxonomy.max_per_run, --all이면 제한 없음). "
-        "하루 배치는 새 이름·배정만 할 이름에 taxonomy.new_name_share 몫을 먼저 둠",
+        "하루 배치는 새 이름·배정만 할 이름에 taxonomy.new_name_share 몫을 먼저 두고, "
+        "시간 상한(taxonomy.max_run_minutes, 그리고 run.time 전)에도 멈춤",
     )
     asg.add_argument(
         "--name", action="append", default=[], metavar="NAME",
@@ -513,7 +514,11 @@ async def _assign(args: argparse.Namespace) -> int:
             before, plan.failures, (r.key for r, _d in selected if r.key not in undone)
         )
         # 기록하기 전에는 저장된 횟수를, 기록한 뒤에는 이번 실행을 더한 횟수를 보인다.
-        stored_lines = assign_memory.streak_lines(before, failed)
+        repeated = {
+            f.key for f in plan.failures
+            if (s := before.get(f.key)) and (s.stage, s.reason) == (f.stage, f.reason)
+        }
+        stored_lines = assign_memory.streak_lines(before, repeated)
         new_lines = assign_memory.streak_lines(streaks, failed)
         if plan.is_empty:
             print("변경 없음")

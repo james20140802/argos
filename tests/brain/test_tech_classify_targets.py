@@ -243,6 +243,11 @@ def test_spread_refine_mixes_redescribes_in_proportion():
         assert abs(refine - k * 40 / 200) <= 1, k
 
 
+def test_spread_refine_always_leads_with_a_new_name():
+    got = spread_refine([*_fresh(1), *_again(10)])
+    assert [r.key for r, _d in got] == ["new00", *(f"ref{i:02d}" for i in range(10))]
+
+
 @pytest.mark.parametrize("targets", [_fresh(3), _again(3), []], ids=["new", "refine", "empty"])
 def test_spread_refine_leaves_one_sided_lists_alone(targets):
     assert spread_refine(targets) == targets

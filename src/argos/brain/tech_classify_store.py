@@ -198,9 +198,10 @@ def spread_refine(targets: Sequence[tuple[NameRow, bool]]) -> list[tuple[NameRow
     refine: list[tuple[NameRow, bool]] = []
     for rd in targets:
         (refine if target_group(*rd) == TargetGroup.REFINE else fresh).append(rd)
+    # 다시 설명 쪽만 반 칸 뒤에 둬 첫 새 이름이 늘 앞선다.
     placed = [
-        ((i + 0.5) / len(side), order, rd)
-        for order, side in enumerate((fresh, refine))
+        ((i + offset) / len(side), order, rd)
+        for order, (side, offset) in enumerate(((fresh, 0.0), (refine, 0.5)))
         for i, rd in enumerate(side)
     ]
     return [rd for _pos, _order, rd in sorted(placed, key=lambda p: p[:2])]

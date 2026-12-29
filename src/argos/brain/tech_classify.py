@@ -51,6 +51,9 @@ def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str 
     return f"{label}: {' / '.join(meanings)}" if meanings else label
 
 
+_LIST_NAMES = 20  # 미리보기의 실패·대기 목록에 적는 최대 이름 수
+
+
 class FailureReason:
     """이름 하나가 계획에서 빠진 이유. 배정 실패 기억 파일에 그대로 저장한다."""
 
@@ -310,6 +313,11 @@ class AssignPlan:
         def cut(items: list) -> list:
             return items if sample is None else items[:sample]
 
+        limit = _LIST_NAMES if sample is None else min(sample, _LIST_NAMES)
+
+        def more(items: tuple) -> list[str]:
+            return [f"  … 외 {len(items) - limit}개"] if len(items) > limit else []
+
         lines.append(f"배정 {sum(len(v) for v in by_leaf.values())}개:")
         for path in sorted(by_leaf):
             items = by_leaf[path]
@@ -340,17 +348,19 @@ class AssignPlan:
             lines.append(
                 f"LLM 실패로 건너뜀 {len(self.failures)}개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):"
             )
-            for f in cut(list(self.failures)):
+            for f in self.failures[:limit]:
                 lines.append(
                     f"  - {f.display} ({stage_label(f.stage)}, {failure_label(f.reason)})"
                 )
+            lines += more(self.failures)
         if self.deferred:
             lines.append(
                 f"시간 상한으로 이번에 다루지 못한 이름 {len(self.deferred)}개 "
                 "(실패가 아님 — 다음 실행에서 이어서):"
             )
-            for display in cut(list(self.deferred)):
+            for display in self.deferred[:limit]:
                 lines.append(f"  - {display}")
+            lines += more(self.deferred)
         return lines
 
 
@@ -445,11 +455,26 @@ def _meaning_text(item: Mapping[str, Any]) -> str:
     return str(item.get("kind") or item.get("one_liner") or "")
 
 
+def _flagged_meanings(items: Sequence[Mapping[str, Any]]) -> list[str]:
+    """뜻이 여러 개라고 밝힌 목록 답의 뜻. 항목의 ``meanings``가 없으면 항목에서 만든다."""
+    own = _meanings(
+        [m for i in items if isinstance(i.get("meanings"), list) for m in i["meanings"]]
+    )
+    if own:
+        return own
+    texts = [_meaning_text(i) for i in items]
+    if len({t.strip().casefold() for t in texts}) == 1:
+        # 종류가 같으면 한 줄 설명으로 구분한다(하나로 뭉치지 않게).
+        texts = [str(i.get("one_liner") or i.get("kind") or "") for i in items]
+    return _meanings(texts)
+
+
 def describe_result(raw: str) -> dict[str, Any] | None:
     """설명 응답 -> dict. 읽을 수 없으면 None.
 
     모델이 뜻마다 객체를 하나씩 답하면(목록이든 연달아든) ``multiple_meanings``로 합친다.
     기술 뜻이 하나뿐이고 나머지가 그 회사·조직이면(또는 같은 답의 반복이면) 뜻 하나다.
+    단, 기술 항목이 스스로 뜻이 여러 개라고 답했으면 합치지 않는다.
     """
     items = _json_values(_THINK_RE.sub("", raw or ""))
     if not items:
@@ -459,6 +484,8 @@ def describe_result(raw: str) -> dict[str, Any] | None:
     tech = [i for i in items if _truthy(i.get("is_technology"), True)]
     if not tech:
         return {**items[0], "multiple_meanings": False}
+    if any(_truthy(i.get("multiple_meanings"), False) for i in tech):
+        return {**tech[0], "multiple_meanings": True, "meanings": _flagged_meanings(items)}
     distinct = {_meaning_text(i).strip().casefold() for i in tech} - {""}
     if len(distinct) == 1 and all(
         str(i.get("not_tech_kind") or "").lower() in ("company", "organization")
@@ -685,9 +712,12 @@ async def build_plan(
             else:  # 한 번도 답을 못 받았고 실패도 없었다 = 시간이 없었다
                 deferred.append(t.display)
                 deferred_keys.append(t.key)
-            # 다시 설명했는데 갈래를 못 정했고 기존 배정 행이 있으면, 새 설명(문서 수 포함)만
-            # 저장할 경우 다시 고르지 않는다. 설명도 버려 다음 실행에서 다시 시도한다.
-            if t.needs_describe and t.existing is not None and t.key in (current or {}):
+            # 설명만 저장하면 다시 고르지 않게 되는 두 경우는 설명도 버려 다음 실행에서 다시
+            # 시도한다: 문서가 문턱보다 적은 새 이름(떼어낸 이름뿐), 기존 배정 행이 있는 다시 설명.
+            if t.needs_describe and (
+                (t.existing is None and t.doc_count < cfg.min_documents)
+                or (t.existing is not None and t.key in (current or {}))
+            ):
                 retry.add(t.key)
     profiles = [p for p in profiles if p.key not in retry]
     assignments = [results[t.key] for t, _p in to_assign if t.key in results] + unclassified

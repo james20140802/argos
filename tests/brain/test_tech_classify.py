@@ -26,7 +26,7 @@ from argos.brain.tech_classify import (
     size_suggestions,
     unclassified_label,
 )
-from argos.brain.tech_classify_store import NameRow, select_targets
+from argos.brain.tech_classify_store import NameRow, rows_after, select_targets
 from argos.brain.tech_evidence import Neighbor
 from argos.config import TaxonomyConfig
 from argos.models.role_assignment import AssignmentSource
@@ -709,7 +709,7 @@ def test_preview_lists_deferred_names():
     plan = AssignPlan(run_id=uuid.uuid4(), deferred=("A", "B", "C"), deferred_keys=("a", "b", "c"))
     lines = plan.preview_lines(sample=2)
     head = "시간 상한으로 이번에 다루지 못한 이름 3개 (실패가 아님 — 다음 실행에서 이어서):"
-    assert lines[lines.index(head) + 1 :] == ["  - A", "  - B"]
+    assert lines[lines.index(head) + 1 :] == ["  - A", "  - B", "  … 외 1개"]
     assert not any("시간 상한" in x for x in AssignPlan(run_id=uuid.uuid4()).preview_lines())
 
 
@@ -784,3 +784,89 @@ def test_failure_labels_and_preview_line(reason, label):
     assert failure_label(reason) == label
     plan = AssignPlan(run_id=uuid.uuid4(), failures=(AssignFailure("foo", "Foo", "describe", reason),))
     assert f"  - Foo (설명 단계, {label})" in plan.preview_lines()
+
+
+# --- 최종 리뷰: 떼어낸 이름·여러 뜻 답 ---------------------------------- #
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["failure", "deferral"])
+async def test_detached_one_doc_name_stays_a_target_when_not_assigned(clock, how):
+    """문서 1개짜리 떼어낸 이름은 설명만 저장되면 다시는 고르지 않는다."""
+
+    class SlowAssign(TimedLLM):
+        async def query(self, role, prompt, **kw):
+            self.cost = 1 if prompt.startswith("Below are sentences") else 100
+            return await super().query(role, prompt, **kw)
+
+    answer = ConnectionError("down") if how == "failure" else {"leaf_index": 0}
+    llm = SlowAssign(
+        clock, describe={"First": TECH, "Solo": TECH},
+        assign={"First": {"leaf_index": 0}, "Solo": answer},
+    )
+    solo = NameRow("id-solo", "solo", "Solo", 1, detached=True)
+    targets = [replace(target("Solo"), doc_count=1)]
+    deadline = None
+    if how == "deferral":
+        targets.insert(0, target("First"))
+        deadline = clock.now + 60
+    assert [r.key for r, _d in select_targets([solo], CFG)] == ["solo"]
+    plan = await build_plan(targets, LEAVES, llm, CFG, current={}, deadline=deadline)
+    if how == "failure":
+        assert _failed(plan) == [("Solo", "assign")]
+    else:
+        assert plan.deferred == ("Solo",) and plan.failures == ()
+    assert "solo" not in [p.key for p in plan.profiles]
+    after = rows_after([solo], plan)
+    assert [r.key for r, _d in select_targets(after, CFG)] == ["solo"]
+
+
+@pytest.mark.asyncio
+async def test_new_name_with_enough_documents_keeps_its_description_when_assign_fails():
+    llm = FakeLLM(describe={"Foo": TECH}, assign={"Foo": ConnectionError("down")})
+    t = replace(target("Foo"), doc_count=CFG.min_documents)
+    plan = await build_plan([t], LEAVES, llm, CFG, current={})
+    assert [p.key for p in plan.profiles] == ["foo"]
+
+
+_FLAGGED = {**_AGENT, "multiple_meanings": True}
+
+
+@pytest.mark.parametrize(
+    "items, meanings",
+    [
+        (  # 뜻 객체마다 자기 meanings
+            [{**_FLAGGED, "meanings": ["editor", "cluster"]},
+             {**_FLAGGED, "meanings": ["cluster", "monitor"]}],
+            ["editor", "cluster", "monitor"],
+        ),
+        (  # 종류가 같고 meanings가 없으면 한 줄 설명으로 구분
+            [{**_FLAGGED, "one_liner": "Writes code."},
+             {**_FLAGGED, "one_liner": "Reviews code.", "meanings": []}],
+            ["Writes code.", "Reviews code."],
+        ),
+        (  # 회사 항목이 곁에 있어도 합치지 않는다
+            [_FLAGGED, {"is_technology": False, "not_tech_kind": "company", "kind": "company"}],
+            ["coding agent", "company"],
+        ),
+    ],
+    ids=["own-meanings", "same-kind", "with-company"],
+)
+def test_describe_result_explicit_multiple_meanings_is_never_collapsed(items, meanings):
+    got = describe_result(json.dumps(items))
+    assert got["multiple_meanings"] is True
+    assert got["meanings"] == meanings
+
+
+def test_preview_cuts_failure_and_deferred_names():
+    deferred = tuple(f"D{i:02d}" for i in range(25))
+    failures = tuple(
+        AssignFailure(f"f{i:02d}", f"F{i:02d}", "assign", FailureReason.TIMEOUT)
+        for i in range(25)
+    )
+    plan = AssignPlan(run_id=uuid.uuid4(), deferred=deferred, failures=failures)
+    for sample, shown in ((None, 20), (100, 20), (2, 2)):
+        lines = plan.preview_lines(sample=sample)
+        assert sum(x.startswith("  - D") for x in lines) == shown, sample
+        assert sum(x.startswith("  - F") for x in lines) == shown, sample
+        assert lines.count(f"  … 외 {25 - shown}개") == 2, sample
+    text = "\n".join(plan.preview_lines())
+    assert "LLM 실패로 건너뜀 25개" in text and "다루지 못한 이름 25개" in text
