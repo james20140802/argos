@@ -5,19 +5,23 @@ import json
 import uuid
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from argos.brain import tech_classify
 from argos.brain import taxonomy as tx
-from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT
+from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT, OllamaInfraError
 from argos.brain.tech_classify import (
+    AssignFailure,
     AssignPlan,
     ExistingProfile,
+    FailureReason,
     ScreenSignals,
     TargetInput,
     UnclassifiedReason,
     build_plan,
     describe_result,
+    failure_label,
     leaves_of,
     size_suggestions,
     unclassified_label,
@@ -62,6 +66,10 @@ class FakeLLM:
 
     async def unload(self, role):
         pass
+
+
+def _failed(plan):
+    return [(f.display, f.stage) for f in plan.failures]
 
 
 def target(display, *, sentences=3, neighbors=(), existing=None, needs=True, **sig):
@@ -118,7 +126,7 @@ async def test_too_few_sentences_skips_the_llm():
     plan = await build_plan([target("Scion", sentences=2)], LEAVES, llm, CFG)
     assert llm.calls == []
     # 진짜 근거 부족은 인프라 실패와 달리 그대로 저장한다(문서가 늘면 다시 설명).
-    assert plan.profiles[0].verdict == TechVerdict.INSUFFICIENT and plan.skipped == ()
+    assert plan.profiles[0].verdict == TechVerdict.INSUFFICIENT and plan.failures == ()
     assert plan.assignments[0].unclassified_reason == UnclassifiedReason.INSUFFICIENT
 
 
@@ -154,7 +162,7 @@ async def test_describe_infra_failure_writes_nothing_and_is_retried(failure):
     )
     assert [p.key for p in plan.profiles] == ["bar"]  # Foo의 기존 설명을 덮어쓰지 않는다
     assert [a.key for a in plan.assignments] == ["bar"]
-    assert plan.skipped == (("Foo", "describe"),)
+    assert _failed(plan) == [("Foo", "describe")]
     assert "LLM 실패로 건너뜀 1개" in "\n".join(plan.preview_lines())
     # 기존 행이 그대로면(문서 8 >= 4*2) 다음 선정에도 다시 들어간다.
     row = NameRow("id-foo", "foo", "Foo", 8, ex, None)
@@ -169,8 +177,8 @@ async def test_assign_infra_failure_does_not_overwrite_existing_assignment(failu
     llm = FakeLLM(describe={"Foo": TECH}, assign={"Foo": failure})
     plan = await build_plan([target("Foo")], LEAVES, llm, CFG, current={"foo": CODING.path})
     assert plan.assignments == ()  # 기존 Auto 배정을 미분류로 덮어쓰지 않는다
-    assert plan.skipped == (("Foo", "assign"),)
-    assert plan.skipped_keys == ("foo",)
+    assert _failed(plan) == [("Foo", "assign")]
+    assert [f.key for f in plan.failures] == ["foo"]
     assert [p.key for p in plan.profiles] == ["foo"]  # 새 이름은 설명이 성공했으니 저장
 
 
@@ -194,8 +202,8 @@ async def test_redescribed_name_whose_assign_fails_is_retried(existing, answer, 
     t = target("Foo", existing=existing, neighbors=[Neighbor("git", 2, ())])
     plan = await build_plan([t], LEAVES, llm, CFG, current={"foo": current})
     assert plan.profiles == () and plan.assignments == ()
-    assert plan.skipped == (("Foo", "assign"),)
-    assert plan.skipped_keys == ("foo",)
+    assert _failed(plan) == [("Foo", "assign")]
+    assert [f.key for f in plan.failures] == ["foo"]
     assert plan.is_empty  # 기존 행과 문서 수가 그대로 남는다
     row = NameRow("id-foo", "foo", "Foo", t.doc_count, existing, AssignmentSource.AUTO)
     assert [r.key for r, _d in select_targets([row], CFG)] == ["foo"]
@@ -220,7 +228,7 @@ async def test_round_two_failure_keeps_round_one_result():
     )
     by = {a.display: a for a in plan.assignments}
     assert by["Codex"].leaf_path == CODING.path and by["Codex"].evidence["round"] == 1
-    assert plan.skipped == ()
+    assert plan.failures == ()
 
 
 @pytest.mark.asyncio
@@ -413,7 +421,7 @@ async def test_multiple_meanings_stay_unclassified_with_a_reason(name, answer):
     assert a.branch_id is None
     assert a.unclassified_reason == UnclassifiedReason.AMBIGUOUS
     assert a.evidence["meanings"] == MEANINGS
-    assert plan.skipped == ()
+    assert plan.failures == ()
     label = unclassified_label(UnclassifiedReason.AMBIGUOUS, MEANINGS)
     assert f"{name} ({label})" in "\n".join(plan.preview_lines())
 
@@ -588,7 +596,7 @@ async def test_past_deadline_calls_nothing_and_defers(clock):
     targets = [target("Foo"), target("AI", common=True), target("Scion", sentences=1)]
     plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now - 1)
     assert llm.calls == [] and plan.llm_calls == 0
-    assert plan.is_empty and plan.skipped == ()
+    assert plan.is_empty and plan.failures == ()
     assert plan.deferred == ("Foo", "AI", "Scion")
     assert plan.deferred_keys == ("foo", "ai", "scion")
 
@@ -613,7 +621,7 @@ async def test_describing_stops_at_the_midpoint_so_described_names_get_assigned(
     assert [c for c in llm.calls if c[0] == "describe"] == [("describe", n) for n in names[:5]]
     assert [a.display for a in plan.assignments] == names[:5]
     assert [p.display for p in plan.profiles] == names[:5]  # 설명 못 한 이름은 프로필도 없다
-    assert plan.deferred == tuple(names[5:]) and plan.skipped == ()
+    assert plan.deferred == tuple(names[5:]) and plan.failures == ()
 
 
 @pytest.mark.asyncio
@@ -633,7 +641,7 @@ async def test_unassigned_names_past_the_deadline_wait_without_failing(clock):
     )
     assert [a.key for a in plan.assignments] == ["first"]
     assert plan.deferred == ("New", "Old") and plan.deferred_keys == ("new", "old")
-    assert plan.skipped == () and plan.skipped_keys == ()
+    assert plan.failures == ()
     # 새 이름은 설명을 저장하고, 배정이 있는 다시 설명한 이름은 버려 다음에 다시 고른다.
     assert [p.key for p in plan.profiles] == ["first", "new"]
 
@@ -647,7 +655,7 @@ async def test_round_two_not_made_in_time_keeps_round_one(clock):
     targets = [target("Codex", neighbors=[Neighbor("cursor", 3, ())]), target("Cursor")]
     plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now + 40)
     assert len(llm.calls) == 4  # 설명 2 + 라운드1 2, 라운드2는 시간 없음
-    assert plan.deferred == () and plan.skipped == ()
+    assert plan.deferred == () and plan.failures == ()
     assert [a.evidence["round"] for a in plan.assignments] == [1, 1]
 
 
@@ -659,7 +667,7 @@ async def test_round_one_failure_stays_a_failure_when_retry_is_out_of_time(clock
     )
     targets = [target("Codex", neighbors=[Neighbor("cursor", 3, ())]), target("Cursor")]
     plan = await build_plan(targets, LEAVES, llm, CFG, deadline=clock.now + 40)
-    assert plan.skipped == (("Codex", "assign"),) and plan.deferred == ()
+    assert _failed(plan) == [("Codex", "assign")] and plan.deferred == ()
 
 
 @pytest.mark.asyncio
@@ -686,7 +694,7 @@ async def test_call_cut_short_by_the_deadline_is_deferred_not_failed(clock, stag
 
     llm = Cut(clock, **answers)
     plan = await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 100)
-    assert plan.deferred == ("Foo",) and plan.skipped == ()
+    assert plan.deferred == ("Foo",) and plan.failures == ()
     assert plan.llm_calls == (1 if stage == "describe" else 2)
 
 
@@ -694,7 +702,7 @@ async def test_call_cut_short_by_the_deadline_is_deferred_not_failed(clock, stag
 async def test_call_that_fails_with_time_left_is_still_skipped(clock):
     llm = TimedLLM(clock, describe={"Foo": ConnectionError("down")})
     plan = await build_plan([target("Foo")], LEAVES, llm, CFG, deadline=clock.now + 100)
-    assert plan.skipped == (("Foo", "describe"),) and plan.deferred == ()
+    assert _failed(plan) == [("Foo", "describe")] and plan.deferred == ()
 
 
 def test_preview_lists_deferred_names():
@@ -703,3 +711,76 @@ def test_preview_lists_deferred_names():
     head = "시간 상한으로 이번에 다루지 못한 이름 3개 (실패가 아님 — 다음 실행에서 이어서):"
     assert lines[lines.index(head) + 1 :] == ["  - A", "  - B"]
     assert not any("시간 상한" in x for x in AssignPlan(run_id=uuid.uuid4()).preview_lines())
+
+
+# --- ARG-358: 실패 이유 ----------------------------------------------- #
+def _infra(cause):
+    exc = OllamaInfraError(str(cause))
+    exc.__cause__ = cause
+    return exc
+
+
+_REQ = httpx.Request("POST", "http://ollama")
+_FAILURES = [
+    (_infra(httpx.ReadTimeout("slow")), FailureReason.TIMEOUT),
+    (_infra(httpx.ConnectTimeout("slow")), FailureReason.TIMEOUT),
+    (_infra(httpx.ConnectError("down")), FailureReason.CONNECTION),
+    (
+        _infra(httpx.HTTPStatusError("500", request=_REQ, response=httpx.Response(500))),
+        FailureReason.MODEL_ERROR,
+    ),
+    (RuntimeError("boom"), FailureReason.MODEL_ERROR),
+    ("not json", FailureReason.UNREADABLE),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, reason", _FAILURES)
+@pytest.mark.parametrize("stage", ["describe", "assign"])
+async def test_failure_carries_its_reason(stage, answer, reason):
+    answers = {"describe": {"Foo": TECH}, "assign": {"Foo": {"leaf_index": 0}}}
+    answers[stage] = {"Foo": answer}
+    plan = await build_plan([target("Foo")], LEAVES, FakeLLM(**answers), CFG)
+    assert plan.failures == (AssignFailure("foo", "Foo", stage, reason),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second, want",
+    [
+        (RuntimeError("boom"), (AssignFailure("codex", "Codex", "assign", FailureReason.MODEL_ERROR),)),
+        ({"leaf_index": 0}, ()),
+    ],
+)
+async def test_assign_failing_round_one_counts_only_if_the_last_round_fails_too(second, want):
+    answers = iter(["not json", second])
+
+    def codex(_prompt):
+        got = next(answers)
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    llm = FakeLLM(
+        describe={"Codex": TECH, "Cursor": TECH},
+        assign={"Codex": codex, "Cursor": {"leaf_index": CODING.index}},
+    )
+    plan = await build_plan(
+        [target("Codex", neighbors=[Neighbor("cursor", 2, ())]), target("Cursor")], LEAVES, llm, CFG
+    )
+    assert plan.failures == want
+
+
+@pytest.mark.parametrize(
+    "reason, label",
+    [
+        (FailureReason.TIMEOUT, "시간 초과(일시 장애)"),
+        (FailureReason.CONNECTION, "연결 오류(일시 장애)"),
+        (FailureReason.MODEL_ERROR, "모델 오류(일시 장애)"),
+        (FailureReason.UNREADABLE, "읽을 수 없는 응답"),
+    ],
+)
+def test_failure_labels_and_preview_line(reason, label):
+    assert failure_label(reason) == label
+    plan = AssignPlan(run_id=uuid.uuid4(), failures=(AssignFailure("foo", "Foo", "describe", reason),))
+    assert f"  - Foo (설명 단계, {label})" in plan.preview_lines()

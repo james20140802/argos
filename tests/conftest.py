@@ -566,3 +566,15 @@ def _isolate_model_turn(monkeypatch, tmp_path):
         return real_open(path)
 
     monkeypatch.setattr(model_turn, "_open_lock", guarded_open)
+
+
+# --------------------------------------------------------------------- #
+# ARG-358: 실제 배정 실패 기억 파일 보호
+# --------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def _isolate_assign_memory(monkeypatch, tmp_path):
+    """``taxonomy assign``이 실패 기억을 ``tmp_path`` 아래에만 읽고 쓰게 한다."""
+    from argos.brain import assign_memory
+
+    path = tmp_path / "assign_failures.json"
+    monkeypatch.setattr(assign_memory, "default_path", lambda: path)

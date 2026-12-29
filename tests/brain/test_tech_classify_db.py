@@ -380,7 +380,7 @@ async def test_rows_after_matches_the_database_after_writing(factory):
         inputs = await store.build_inputs(session, selected, CFG, all_rows=rows)
         plan = await build_plan(inputs, leaves_of(tree), MixedLLM(), CFG,
                                 current=await store.current_assignments(session, tree))
-        assert sorted(plan.skipped_keys) == [
+        assert sorted(f.key for f in plan.failures) == [
             "zzclsmassignfail", "zzclsmdescribefail", "zzclsmredescribefail"
         ]
         assert [d for d, _why in plan.kept] == ["Zzclsmkept"]

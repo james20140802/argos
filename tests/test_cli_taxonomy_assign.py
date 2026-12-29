@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import uuid
 from dataclasses import replace
 from datetime import datetime
@@ -13,10 +14,12 @@ from types import SimpleNamespace
 import pytest
 
 from argos import cli, taxonomy_cli
+from argos.brain import assign_memory
 from argos.brain import taxonomy as tx
 from argos.brain import taxonomy_store
 from argos.brain import tech_classify_store as store
 from argos.brain.tech_classify import (
+    AssignFailure,
     AssignmentWrite,
     AssignPlan,
     ExistingProfile,
@@ -63,6 +66,10 @@ def _row(eid, docs, described=None, source=None):
         else ExistingProfile(TechVerdict.TECHNOLOGY, None, "k", "설명", "role", described)
     )
     return store.NameRow(eid, eid, eid.upper(), docs, profile, source)
+
+
+def _fail(key, stage="describe", reason="Unreadable"):
+    return AssignFailure(key, key.upper(), stage, reason)
 
 
 def _plan():
@@ -220,7 +227,7 @@ def _skip_e3(env):
         plan,
         assignments=(*plan.assignments,
                      AssignmentWrite("e4", "e4", "E4", "b1", "에이전트 > 코딩", None, {})),
-        skipped=(("E3", "describe"),), skipped_keys=("e3",),
+        failures=(_fail("e3"),),
     )
 
 
@@ -236,7 +243,7 @@ def test_assign_yes_reports_processed_and_waiting(env, capsys):
 def test_assign_waiting_counts_cover_all_rows_beyond_the_limit(env, capsys):
     env["plan"] = AssignPlan(run_id=uuid.uuid4(), profiles=(
         ProfileWrite("e1", "e1", "E1", TechVerdict.NOT_TECHNOLOGY, described_doc_count=3),
-    ), skipped=(), unassign=(("e1", "E1"),))
+    ), unassign=(("e1", "E1"),))
     assert run("assign", "--yes", "--limit", "1") == 0
     assert _counts(capsys.readouterr().out) == [
         "처리: 새 이름 1개 · 배정만 0개 · 다시 설명 0개",
@@ -285,8 +292,9 @@ def test_assign_all_shows_reassigned_count(env, capsys):
 )
 def test_assign_with_nothing_to_write_still_reports(env, capsys, rows, message, waiting):
     if rows is None:
-        env["plan"] = AssignPlan(run_id=uuid.uuid4(), skipped=(("E1", "describe"),),
-                                 skipped_keys=("e1", "e2", "e3", "e4"))
+        env["plan"] = AssignPlan(
+            run_id=uuid.uuid4(), failures=tuple(_fail(k) for k in ("e1", "e2", "e3", "e4"))
+        )
     else:
         env["rows"] = rows
     assert run("assign", "--yes") == 0
@@ -449,3 +457,79 @@ def test_assign_past_the_deadline_writes_nothing_and_reports(env, capsys, monkey
     assert "변경 없음" in out and "(LLM 호출 0회)" in out
     assert _counts(out) == [f"처리: {ZERO}", f"남은 대기: {SAME}"]
     assert env["written"] == [] and env["session"].commits == 0
+
+
+# --- ARG-358: 계속 실패하는 이름 --------------------------------------- #
+STREAK = "🔁 연속 실패 — 설명 단계, 읽을 수 없는 응답: E3 {}회"
+
+
+def _stored():
+    return {key: s.count for key, s in assign_memory.load().items()}
+
+
+def _streaks(out):
+    return [line for line in out.splitlines() if line.startswith("🔁")]
+
+
+def test_assign_shows_a_repeated_failure_and_clears_it_on_success(env, capsys):
+    _skip_e3(env)
+    assert run("assign", "--yes") == 0
+    assert _streaks(capsys.readouterr().out) == [] and _stored() == {"e3": 1}
+    assert run("assign", "--yes") == 0
+    out = capsys.readouterr().out
+    assert STREAK.format(2) in out
+    lines = out.splitlines()
+    assert lines[lines.index(STREAK.format(2)) + 1].startswith("처리:")  # 개수 바로 앞
+    env["plan"] = _plan()
+    assert run("assign", "--yes") == 0
+    assert _streaks(capsys.readouterr().out) == [] and _stored() == {}
+
+
+def test_assign_deferred_name_keeps_its_count(env):
+    _skip_e3(env)
+    assert run("assign", "--yes") == 0
+    env["plan"] = replace(_plan(), deferred=("E3",), deferred_keys=("e3",))
+    assert run("assign", "--yes") == 0
+    assert _stored() == {"e3": 1}
+
+
+@pytest.mark.parametrize("argv, reply", [(("--dry-run",), None), ((), "n")])
+def test_assign_without_writing_leaves_the_memory_alone(env, capsys, monkeypatch, argv, reply):
+    _skip_e3(env)
+    assign_memory.save({"e3": assign_memory.Streak("E3", "describe", "Unreadable", 2)})
+    before = assign_memory.default_path().read_bytes()
+    monkeypatch.setattr("builtins.input", lambda _p: reply)
+    run("assign", *argv)
+    assert _streaks(capsys.readouterr().out) == [STREAK.format(2)]  # 저장된 횟수
+    assert assign_memory.default_path().read_bytes() == before
+
+
+def test_assign_records_failures_even_when_nothing_is_written(env, capsys):
+    env["plan"] = AssignPlan(run_id=uuid.uuid4(), failures=(_fail("e3"),))
+    assert run("assign", "--yes") == 0
+    assert run("assign", "--dry-run") == 0
+    assert _stored() == {"e3": 1}
+    capsys.readouterr()
+    assert run("assign", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "변경 없음" in out and STREAK.format(2) in out and _stored() == {"e3": 2}
+    assert run("assign", "--dry-run") == 0
+    assert _streaks(capsys.readouterr().out) == [STREAK.format(2)] and _stored() == {"e3": 2}
+
+
+def test_assign_does_not_record_when_writing_fails(env, monkeypatch):
+    async def write_plan(_s, plan):
+        raise RuntimeError("db down")
+
+    _skip_e3(env)
+    monkeypatch.setattr(store, "write_plan", write_plan)
+    with contextlib.suppress(RuntimeError):
+        assert run("assign", "--yes") != 0
+    assert not assign_memory.default_path().exists()
+
+
+def test_assign_with_an_unreadable_memory_path_still_writes(env):
+    _skip_e3(env)
+    assign_memory.default_path().mkdir()
+    assert run("assign", "--yes") == 0
+    assert len(env["written"]) == 1 and env["session"].commits == 1

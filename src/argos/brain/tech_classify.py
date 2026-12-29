@@ -21,7 +21,9 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
-from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT
+import httpx
+
+from argos.brain.ollama_client import LARGE_MODEL_TIMEOUT, OllamaInfraError
 from argos.brain.taxonomy import Tree, iter_branches
 from argos.brain.taxonomy_draft import _THINK_RE, _parse_json
 from argos.brain.tech_evidence import Neighbor
@@ -38,7 +40,7 @@ class UnclassifiedReason:
     NO_FIT = "NoFittingBranch"  # LLM이 맞는 갈래가 없다고 함(-1)
     AMBIGUOUS = "MultipleMeanings"  # 이름이 서로 무관한 여러 뜻으로 쓰임
     # LLM 인프라 실패(연결·타임아웃·응답 파싱 불가)는 미분류로 저장하지 않는다 —
-    # 계획에서 빼고(``AssignPlan.skipped``) 다음 실행에서 다시 대상이 된다.
+    # 계획에서 빼고(``AssignPlan.failures``) 다음 실행에서 다시 대상이 된다.
 
 
 def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str | None:
@@ -47,6 +49,48 @@ def unclassified_label(reason: str | None, meanings: Sequence[str] = ()) -> str 
         return reason
     label = f"{reason} — 뜻이 여러 개라 하나로 정할 수 없음"
     return f"{label}: {' / '.join(meanings)}" if meanings else label
+
+
+class FailureReason:
+    """이름 하나가 계획에서 빠진 이유. 배정 실패 기억 파일에 그대로 저장한다."""
+
+    TIMEOUT = "Timeout"
+    CONNECTION = "Connection"
+    MODEL_ERROR = "ModelError"
+    UNREADABLE = "Unreadable"
+
+
+_FAILURE_LABELS = {
+    FailureReason.TIMEOUT: "시간 초과(일시 장애)",
+    FailureReason.CONNECTION: "연결 오류(일시 장애)",
+    FailureReason.MODEL_ERROR: "모델 오류(일시 장애)",
+    FailureReason.UNREADABLE: "읽을 수 없는 응답",
+}
+
+
+def failure_label(reason: str) -> str:
+    return _FAILURE_LABELS.get(reason, reason)
+
+
+def stage_label(stage: str) -> str:
+    return "설명 단계" if stage == "describe" else "배정 단계"
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, OllamaInfraError):
+        if isinstance(exc.__cause__, httpx.TimeoutException):
+            return FailureReason.TIMEOUT
+        if isinstance(exc.__cause__, httpx.ConnectError):
+            return FailureReason.CONNECTION
+    return FailureReason.MODEL_ERROR
+
+
+@dataclass(frozen=True)
+class AssignFailure:
+    key: str
+    display: str
+    stage: str  # "describe" | "assign"
+    reason: str  # FailureReason
 
 
 # --------------------------------------------------------------------- #
@@ -240,11 +284,10 @@ class AssignPlan:
     unassign: tuple[tuple[Any, str], ...] = ()  # (entity_id, display)
     screened: tuple[tuple[str, str], ...] = ()  # (display, NotTechReason)
     # LLM 인프라 실패로 이번 계획에서 뺀 이름(아무것도 쓰지 않는다 → 다음 실행에서 다시 대상).
-    skipped: tuple[tuple[str, str], ...] = ()  # (display, "describe" | "assign")
+    failures: tuple[AssignFailure, ...] = ()
     llm_calls: int = 0
     # 다시 설명한 결과가 부족해 기존 설명·갈래를 유지한 이름.
     kept: tuple[tuple[str, str], ...] = ()  # (display, 이유)
-    skipped_keys: tuple[str, ...] = ()  # ``skipped``에 든 이름의 키
     # 시간 상한에 걸려 이번에 다루지 못한 이름. 실패가 아니라 대기다.
     deferred: tuple[str, ...] = ()  # display
     deferred_keys: tuple[str, ...] = ()
@@ -293,12 +336,14 @@ class AssignPlan:
             lines.append(f"기존 자동 배정을 지울 이름 {len(self.unassign)}개:")
             for _eid, display in cut(list(self.unassign)):
                 lines.append(f"  - {display}")
-        if self.skipped:
+        if self.failures:
             lines.append(
-                f"LLM 실패로 건너뜀 {len(self.skipped)}개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):"
+                f"LLM 실패로 건너뜀 {len(self.failures)}개 (배정은 쓰지 않음 — 다음 실행에서 다시 시도):"
             )
-            for display, stage in cut(list(self.skipped)):
-                lines.append(f"  - {display} ({'설명' if stage == 'describe' else '배정'} 단계)")
+            for f in cut(list(self.failures)):
+                lines.append(
+                    f"  - {f.display} ({stage_label(f.stage)}, {failure_label(f.reason)})"
+                )
         if self.deferred:
             lines.append(
                 f"시간 상한으로 이번에 다루지 못한 이름 {len(self.deferred)}개 "
@@ -514,8 +559,7 @@ async def build_plan(
     unclassified: list[AssignmentWrite] = []
 
     # --- 판정·설명
-    skipped: list[tuple[str, str]] = []
-    skipped_keys: list[str] = []
+    failures: list[AssignFailure] = []
     kept: list[tuple[str, str]] = []
     deferred: list[str] = []
     deferred_keys: list[str] = []
@@ -545,11 +589,10 @@ async def build_plan(
                 deferred_keys.append(t.key)
                 continue
             calls += used_llm
-            if got is None:
+            if isinstance(got, str):
                 # 인프라 실패: 프로필·배정을 쓰지 않는다. 기존 행(설명·described_doc_count)은
                 # 그대로 남아 다음 실행에서 다시 대상이 된다.
-                skipped.append((t.display, "describe"))
-                skipped_keys.append(t.key)
+                failures.append(AssignFailure(t.key, t.display, "describe", got))
                 continue
             if got.verdict == TechVerdict.INSUFFICIENT and _has_description(t.existing):
                 why = (
@@ -596,7 +639,7 @@ async def build_plan(
     # --- 배정 (라운드 1: 전부, 라운드 2+: 이웃 갈래가 바뀐 이름만)
     results: dict[str, AssignmentWrite] = {}
     pending = list(to_assign)
-    failed: set[str] = set()
+    failed: dict[str, str] = {}  # 키 -> 마지막 실패 이유
     for round_no in range(1, cfg.assign_rounds + 1):
         if not pending or not leaves:
             break
@@ -611,10 +654,10 @@ async def build_plan(
                 calls += cut_off.calls
                 continue
             calls += used
-            if write is None:
+            if isinstance(write, str):
                 # 인프라 실패: 앞 라운드 결과가 있으면 그것을 두고, 없으면 배정을 쓰지 않는다
-                # (기존 Auto 배정을 미분류로 덮어쓰지 않는다 — 아래에서 skipped로 보고).
-                failed.add(t.key)
+                # (기존 Auto 배정을 미분류로 덮어쓰지 않는다 — 아래에서 failures로 보고).
+                failed[t.key] = write
                 continue
             results[t.key] = write
             new_cur[t.key] = write.leaf_path
@@ -638,8 +681,7 @@ async def build_plan(
     for t, _p in to_assign:
         if t.key not in results:
             if t.key in failed:
-                skipped.append((t.display, "assign"))
-                skipped_keys.append(t.key)
+                failures.append(AssignFailure(t.key, t.display, "assign", failed[t.key]))
             else:  # 한 번도 답을 못 받았고 실패도 없었다 = 시간이 없었다
                 deferred.append(t.display)
                 deferred_keys.append(t.key)
@@ -655,10 +697,9 @@ async def build_plan(
         assignments=tuple(assignments),
         unassign=tuple(unassign),
         screened=tuple(screened),
-        skipped=tuple(skipped),
+        failures=tuple(failures),
         llm_calls=calls,
         kept=tuple(kept),
-        skipped_keys=tuple(skipped_keys),
         deferred=tuple(deferred),
         deferred_keys=tuple(deferred_keys),
     )
@@ -687,9 +728,9 @@ async def _describe(
     cfg: TaxonomyConfig,
     model_name: str | None,
     deadline: float | None,
-) -> tuple[ProfileWrite | None, int]:
-    """(프로필 | None=LLM 인프라 실패, LLM 호출 수). 문장 부족·LLM의 enough=false는
-    정상 Insufficient로 프로필을 만든다. 연결 오류·타임아웃·읽을 수 없는 응답은 None."""
+) -> tuple[ProfileWrite | str, int]:
+    """(프로필 | 실패 이유, LLM 호출 수). 문장 부족·LLM의 enough=false는
+    정상 Insufficient로 프로필을 만든다. 연결 오류·타임아웃·읽을 수 없는 응답은 실패 이유."""
     reason = screen(t.signals, cfg)
     base = dict(entity_id=t.entity_id, key=t.key, display=t.display, described_doc_count=t.doc_count)
     if reason is not None:
@@ -711,11 +752,11 @@ async def _describe(
         raise
     except Exception as exc:  # noqa: BLE001 — 한 이름 실패가 배치 전체를 막지 않게
         logger.warning("taxonomy assign: describe %s failed: %r", t.display, exc)
-        return None, 1
+        return _failure_reason(exc), 1
     data = describe_result(raw)
     if data is None:
         logger.warning("taxonomy assign: describe %s returned unreadable JSON", t.display)
-        return None, 1
+        return FailureReason.UNREADABLE, 1
     kind = str(data.get("kind") or "").strip()[:120] or None
     desc = str(data.get("description_ko") or "").strip()[:200] or None
     role_en = str(data.get("one_liner") or "").strip()[:400] or None
@@ -790,8 +831,8 @@ async def _assign_one(
     cur: Mapping[str, str | None],
     round_no: int,
     deadline: float | None,
-) -> tuple[AssignmentWrite | None, int]:
-    """(배정 | None=LLM 인프라 실패, 호출 수). -1(맞는 갈래 없음)은 정상 미분류다."""
+) -> tuple[AssignmentWrite | str, int]:
+    """(배정 | 실패 이유, 호출 수). -1(맞는 갈래 없음)은 정상 미분류다."""
     one_liner = prof.role_en or prof.description or "(not enough source sentences)"
     prompt = ASSIGN_PROMPT.format(
         name=t.display,
@@ -806,11 +847,11 @@ async def _assign_one(
         raise
     except Exception as exc:  # noqa: BLE001 — 한 이름 실패가 배치 전체를 막지 않게
         logger.warning("taxonomy assign: assign %s failed: %r", t.display, exc)
-        return None, 1
+        return _failure_reason(exc), 1
     idx, reason, ok = parse_leaf_index(raw, len(leaves))
     if not ok:
         logger.warning("taxonomy assign: assign %s returned unreadable JSON", t.display)
-        return None, 1
+        return FailureReason.UNREADABLE, 1
     evidence = _evidence_dict(t, prof, cur, reason=reason, round_no=round_no)
     if idx is None:
         return (

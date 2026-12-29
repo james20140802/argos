@@ -8,6 +8,7 @@ import pytest
 
 from argos.brain.tech_classify import (
     AssignmentWrite,
+    AssignFailure,
     AssignPlan,
     ExistingProfile,
     ProfileWrite,
@@ -155,8 +156,8 @@ def test_rows_after_assigned_names_are_no_longer_pending():
 
 def test_rows_after_skipped_names_stay_pending():
     # 설명 단계 실패: 아무것도 안 쓴다. 배정 단계 실패(새 이름): 설명만 남는다.
-    assert _pending(_after([row("a", 3)], skipped=(("A", "describe"),))) == {"a": TargetGroup.NEW}
-    after = _after([row("a", 3)], profiles=(_profile("a"),), skipped=(("A", "assign"),))
+    assert _pending(_after([row("a", 3)], failures=(AssignFailure("a", "A", "describe", "Timeout"),))) == {"a": TargetGroup.NEW}
+    after = _after([row("a", 3)], profiles=(_profile("a"),), failures=(AssignFailure("a", "A", "assign", "Timeout"),))
     assert _pending(after) == {"a": TargetGroup.UNASSIGNED}
 
 

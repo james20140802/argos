@@ -438,14 +438,17 @@ def _waiting(rows):
     return store.count_groups(store.select_targets(rows, settings.user.taxonomy))
 
 
-def _print_counts(processed, rows, after_rows, *, planned: bool) -> None:
-    """처리 개수와 남은 대기(기록 전 → 후)."""
+def _print_counts(processed, rows, after_rows, *, planned: bool, streaks=()) -> None:
+    """연속 실패, 처리 개수와 남은 대기(기록 전 → 후)."""
+    for line in streaks:
+        print(line)
     print(f"{'처리 예정' if planned else '처리'}: {_group_counts(processed)}")
     label = "기록하면 남을 대기" if planned else "남은 대기"
     print(f"{label}: {_group_counts(_waiting(rows), _waiting(after_rows))}")
 
 
 async def _assign(args: argparse.Namespace) -> int:
+    from argos.brain import assign_memory
     from argos.brain import tech_classify_store as store
     from argos.brain.tech_classify import size_suggestions
     from argos.config import settings
@@ -503,19 +506,32 @@ async def _assign(args: argparse.Namespace) -> int:
         for line in size_suggestions(_size_counts(current, plan, inputs), cfg):
             print(f"💡 {line}")
         print(f"(LLM 호출 {plan.llm_calls}회)")
+        failed = {f.key for f in plan.failures}
+        undone = {*failed, *plan.deferred_keys}
+        before = assign_memory.load()
+        streaks = assign_memory.advance(
+            before, plan.failures, (r.key for r, _d in selected if r.key not in undone)
+        )
+        # 기록하기 전에는 저장된 횟수를, 기록한 뒤에는 이번 실행을 더한 횟수를 보인다.
+        stored_lines = assign_memory.streak_lines(before, failed)
+        new_lines = assign_memory.streak_lines(streaks, failed)
         if plan.is_empty:
             print("변경 없음")
-            _print_counts(store.count_groups(()), rows, rows, planned=args.dry_run)
+            if not args.dry_run:
+                assign_memory.save(streaks)
+            _print_counts(
+                store.count_groups(()), rows, rows, planned=args.dry_run,
+                streaks=stored_lines if args.dry_run else new_lines,
+            )
             return EXIT_OK
-        undone = {*plan.skipped_keys, *plan.deferred_keys}
         processed = store.count_groups((r, d) for r, d in selected if r.key not in undone)
         after = store.rows_after(rows, plan)
         if args.dry_run:
-            _print_counts(processed, rows, after, planned=True)
+            _print_counts(processed, rows, after, planned=True, streaks=stored_lines)
             print("--dry-run: DB에는 아무것도 쓰지 않았습니다.")
             return EXIT_OK
         if not args.yes:
-            _print_counts(processed, rows, after, planned=True)
+            _print_counts(processed, rows, after, planned=True, streaks=stored_lines)
             reply = input("이대로 기록할까요? [y/N] ").strip().lower()
             if reply not in ("y", "yes"):
                 print("취소되었습니다.")
@@ -523,8 +539,9 @@ async def _assign(args: argparse.Namespace) -> int:
                 return EXIT_GENERIC
         n = await store.write_plan(session, plan)
         await session.commit()
+        assign_memory.save(streaks)
     print(f"✅ 배정을 기록했습니다 ({n}행, run {plan.run_id}).")
-    _print_counts(processed, rows, after, planned=False)
+    _print_counts(processed, rows, after, planned=False, streaks=new_lines)
     return EXIT_OK
 
 
