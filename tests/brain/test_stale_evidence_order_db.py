@@ -297,3 +297,73 @@ async def test_resummarize_targets_events_without_sections_but_not_tombstones(se
     assert fresh in targets
     assert done not in targets and tomb not in targets
     assert fresh not in renames  # --rename-stale 대상(이름 낡음/무명)은 그대로
+
+
+# ── ARG-354: 실패한 사건은 뒤로 ─────────────────────────────────────
+
+
+async def _seed_targets(session_factory) -> list[uuid.UUID]:
+    """다시 요약 대상 3건(오래된 순). 다른 테스트의 사건보다 앞서도록 1970년."""
+    ids = [uuid.uuid4() for _ in range(3)]
+    base = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    async with session_factory() as session:
+        for n, event_id in enumerate(ids):
+            session.add(
+                TechEvent(id=event_id, occurred_at=base + timedelta(days=n), title=None)
+            )
+            await session.flush()
+            # 첫 사건은 기사 2건 — 상한은 행이 아니라 사건 수다.
+            for m in range(2 if n == 0 else 1):
+                item = _item(f"arg354-{n}-{m}", title=f"{n}-{m}", published_at=NOW)
+                session.add(item)
+                await session.flush()
+                session.add(
+                    EventDocument(
+                        id=uuid.uuid4(), event_id=event_id, tech_item_id=item.id
+                    )
+                )
+        await session.commit()
+    return ids
+
+
+async def _target_ids(session_factory, **kwargs) -> list[uuid.UUID]:
+    async with session_factory() as session:
+        events = await fetch_stale_events(session, include_unsectioned=True, **kwargs)
+    return [e.event_id for e in events]
+
+
+@pytest.mark.asyncio
+async def test_failed_events_go_after_untried_ones_within_limit(session_factory):
+    first, second, third = await _seed_targets(session_factory)
+    got = await _target_ids(session_factory, limit=2, retry_last=[first])
+    assert got == [second, third]
+
+
+@pytest.mark.asyncio
+async def test_when_only_failed_remain_oldest_attempt_comes_first(session_factory):
+    first, second, third = await _seed_targets(session_factory)
+    others = [
+        i for i in await _target_ids(session_factory) if i not in (first, second, third)
+    ]
+    retry_last = [third, first, second, *others]
+    async with session_factory() as session:
+        events = await fetch_stale_events(
+            session, include_unsectioned=True, limit=3, retry_last=retry_last
+        )
+    assert [e.event_id for e in events] == [third, first, second]
+    assert [len(e.docs) for e in events] == [1, 2, 1]
+
+
+@pytest.mark.asyncio
+async def test_empty_memory_keeps_old_order(session_factory):
+    seeded = await _seed_targets(session_factory)
+    assert await _target_ids(session_factory, limit=3, retry_last=[]) == seeded
+    assert await _target_ids(session_factory, limit=3) == seeded
+
+
+@pytest.mark.asyncio
+async def test_rename_stale_order_ignores_memory(session_factory):
+    first, second, _ = await _seed_targets(session_factory)
+    async with session_factory() as session:
+        events = await fetch_stale_events(session, limit=2, retry_last=[first])
+    assert [e.event_id for e in events] == [first, second]
