@@ -40,6 +40,7 @@ async def _world():
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from sqlalchemy.pool import NullPool
 
+    from argos.models.classification_report import ClassificationReport
     from argos.models.document_entity import DocumentEntity
     from argos.models.entity import Entity
     from argos.models.entity_alias import AliasRule, EntityAlias
@@ -136,6 +137,9 @@ async def _world():
             await s.commit()
     finally:
         async with Session() as s:
+            await s.execute(
+                delete(ClassificationReport).where(ClassificationReport.target_name.like(f"% {sfx}"))
+            )
             for ev_id in event_ids:
                 ev = await s.get(TechEvent, ev_id)
                 if ev is not None and ev.merged_into_id is not None:
@@ -624,3 +628,67 @@ async def test_event_news_equals_per_chip_lookup():
             expected = await _per_chip_news(s, this_event, ids)
         assert merged == expected
         assert merged  # 비어 있으면 동등성 검증이 무의미하다
+
+
+# --- ARG-347: 끊은 쌍 ----------------------------------------------------------
+
+
+async def _block(Session, a, b) -> None:
+    from argos.services.classification_report import report_not_similar
+
+    async with Session() as s:
+        await report_not_similar(s, a.id, b.id)
+
+
+async def test_blocked_pair_gone_from_mixed_timeline_and_event_news():
+    async with _world() as (Session, w):
+        c = await w.tech("charlie")
+        b = await w.tech("bravo")
+        b_event = await w.event(b, 7, title="B 사건")
+        keep = await w.tech("keeper")
+        keep_event = await w.event(keep, 3)
+        await w.s.commit()
+        this_event = uuid.uuid4()
+        await _block(Session, w.base, b)
+        async with Session() as s:
+            similar = await fetch_similar_techs(s, w.base.id)
+            mixed = await fetch_mixed_timeline(s, _ref(w.base), similar)
+            # 칩 c와는 끊지 않았지만, 다른 칩과 끊긴 기술은 사건 소식에서 빠진다.
+            assert b.id in {t.entity_id for t in await fetch_similar_techs(s, c.id)}
+            news = await fetch_event_similar_news(s, this_event, [w.base.id, c.id])
+        assert b.id not in {t.entity_id for t in similar}
+        assert b_event.id not in {e.id for e in mixed}
+        assert [n.event.id for n in news] == [keep_event.id]
+
+
+async def test_blocked_slot_is_filled_by_next_candidate():
+    async with _world() as (Session, w):
+        techs = []
+        for i in range(SIMILAR_LIMIT + 1):
+            t = await w.tech(f"tool{i}")
+            await w.event(t, i)
+            techs.append(t)
+        await w.s.commit()
+        top = techs[-1]
+        await _block(Session, w.base, top)
+        async with Session() as s:
+            got = await fetch_similar_techs(s, w.base.id)
+        assert [t.entity_id for t in got] == [t.id for t in reversed(techs[:-1])]
+
+
+async def test_similar_works_without_block_table(monkeypatch):
+    from argos.web.services import similar as similar_mod
+
+    async with _world() as (Session, w):
+        b = await w.tech("bravo")
+        await w.event(b, 1)
+        await w.s.commit()
+        await _block(Session, w.base, b)
+
+        async def _missing(session):
+            return False
+
+        monkeypatch.setattr(similar_mod, "_pair_blocks_exist", _missing)
+        async with Session() as s:
+            assert [t.entity_id for t in await fetch_similar_techs(s, w.base.id)] == [b.id]
+            assert await similar_mod.fetch_blocked_similar(s, [w.base.id]) == {}

@@ -15,13 +15,14 @@ import logging
 import re
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from argos.brain.alias_store import blocked_alias_pairs, manual_assigned_ids
 from argos.brain.entity_aliases import find_roots, lowercase_ratios, trusted_vendors
 from argos.brain.entity_frequency import common_names
 from argos.brain.entity_names import canonical_name
@@ -38,10 +39,11 @@ from argos.config import AliasConfig, TaxonomyConfig, settings
 from argos.models.document_entity import DocumentEntity
 from argos.models.entity import Entity
 from argos.models.entity_alias import EntityAlias
+from argos.models.not_technology_pin import NotTechnologyPin
 from argos.models.role_assignment import AssignmentSource, RoleAssignment
 from argos.models.tech_item import TechItem
 from argos.models.technology_profile import TechnologyProfile, TechVerdict
-from argos.services.technology_names import pick_display_names
+from argos.services.technology_names import detached_from, pick_display_names
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,26 @@ async def tables_exist(session: AsyncSession) -> bool:
     return found is True
 
 
+async def pinned_entity_ids(session: AsyncSession) -> set[uuid.UUID]:
+    """사람이 "기술 아님"으로 고정한 이름과 그 이름의 지금 대표 (ARG-348).
+
+    마이그레이션(ARG-345) 전 DB에는 표가 없다 — 고정 없음으로 본다.
+    """
+    exists = await session.scalar(
+        text("SELECT to_regclass('public.not_technology_pins') IS NOT NULL")
+    )
+    if exists is not True:
+        return set()
+    rows = (
+        await session.execute(
+            select(NotTechnologyPin.entity_id, EntityAlias.canonical_entity_id).outerjoin(
+                EntityAlias, EntityAlias.alias_entity_id == NotTechnologyPin.entity_id
+            )
+        )
+    ).all()
+    return {eid for row in rows for eid in row if eid is not None}
+
+
 # --------------------------------------------------------------------- #
 # 대상 고르기
 # --------------------------------------------------------------------- #
@@ -78,6 +100,8 @@ class NameRow:
     doc_count: int
     profile: ExistingProfile | None = None
     assignment_source: AssignmentSource | None = None
+    pinned: bool = False  # 사람이 "기술 아님"으로 고정 (ARG-348)
+    detached: bool = False  # 사람이 떼어냈고 아직 설명이 없는 이름 (ARG-349)
 
 
 def needs_refine(row: NameRow, cfg: TaxonomyConfig) -> bool:
@@ -95,16 +119,18 @@ def select_targets(
     all_names: bool = False,
     limit: int | None = None,
 ) -> list[tuple[NameRow, bool]]:
-    """(대상, 설명 필요 여부) 목록. 문서 많은 순. 순수 함수.
+    """(대상, 설명 필요 여부) 목록. 떼어낸 이름 먼저, 그다음 문서 많은 순. 순수 함수.
 
-    - 문서 수 < ``min_documents``와 ``Manual`` 배정은 대상이 아니다.
+    - 문서 수 < ``min_documents``, ``Manual`` 배정, 고정된 이름(``pinned``)은 대상이 아니다.
+      단 떼어낸 이름(``detached``)은 문서가 하나라도 있으면 문턱을 보지 않는다.
     - 하루 배치: 새 이름(설명 없음), 문서가 늘어 다시 설명할 이름, 설명은 있는데
       배정 행이 없는 기술(갈래가 지워진 경우)만.
     - ``all_names``(소급): 위 조건 없이 전부 다시 배정한다(설명은 필요할 때만).
     """
     out: list[tuple[NameRow, bool]] = []
     for row in rows:
-        if row.doc_count < cfg.min_documents:
+        threshold = 1 if row.detached else cfg.min_documents
+        if row.pinned or row.doc_count < threshold:
             continue
         if row.assignment_source == AssignmentSource.MANUAL:
             continue
@@ -120,7 +146,7 @@ def select_targets(
             and row.assignment_source is None
         ):
             out.append((row, False))
-    out.sort(key=lambda rd: (-rd[0].doc_count, rd[0].key))
+    out.sort(key=lambda rd: (not rd[0].detached, -rd[0].doc_count, rd[0].key))
     return out if limit is None else out[:limit]
 
 
@@ -159,6 +185,8 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
             await session.execute(select(RoleAssignment.entity_id, RoleAssignment.source))
         ).all()
     }
+    pinned = await pinned_entity_ids(session)
+    cut = {eid for pair in await blocked_alias_pairs(session) for eid in pair}
     out: list[NameRow] = []
     for eid, docs in docs_of.items():
         if eid not in entities:
@@ -173,6 +201,8 @@ async def load_name_rows(session: AsyncSession) -> list[NameRow]:
                 doc_count=len(docs),
                 profile=_existing(p) if p is not None else None,
                 assignment_source=sources.get(eid),
+                pinned=eid in pinned,
+                detached=p is None and eid in cut,
             )
         )
     return out
@@ -324,12 +354,18 @@ async def build_inputs(
             if len(surfaces) >= 1:
                 evidence.add_text(body, name_patterns(surfaces))
 
+    blocked = await blocked_alias_pairs(session)
     out: list[TargetInput] = []
     for row, describe in selected:
         texts = [body for _did, body in docs_by_target.get(row.entity_id, [])]
         member_ids = [row.entity_id, *members_of.get(row.entity_id, [])]
         members = [(key_of[m], name_of[m]) for m in member_ids if m in key_of]
-        display, others = pick_display_names(members, row.key, texts) if members else (row.name, ())
+        excluded = frozenset(
+            key_of[i] for i in detached_from(blocked, member_ids) if i in key_of
+        )
+        display, others = (
+            pick_display_names(members, row.key, texts, excluded) if members else (row.name, ())
+        )
         display = prefer_full_name(display, others, texts)
         sentences = extract_sentences(
             texts, display, limit=MAX_SENTENCES, max_chars=MAX_SENTENCE_CHARS
@@ -410,7 +446,13 @@ def prefer_full_name(display: str, others: Sequence[str], texts: Sequence[str]) 
 # 쓰기
 # --------------------------------------------------------------------- #
 async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
-    """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다."""
+    """계획을 쓴다. 커밋은 호출자 몫. ``Manual`` 배정 행은 바꾸거나 지우지 않는다.
+
+    계획을 세운 뒤 별칭이 된 이름(떼기를 되돌린 경우 등)은 건너뛴다(ARG-349).
+    계획을 세운 뒤 배정을 사람이 고친 이름은 프로필도 해제도 쓰지 않는다(ARG-317).
+
+    "기술 아님"으로 고정된 이름은 프로필·배정 모두 건드리지 않는다(ARG-348).
+    """
     if plan.is_empty:
         return 0
     if not await tables_exist(session):
@@ -418,6 +460,25 @@ async def write_plan(session: AsyncSession, plan: AssignPlan) -> int:
             "technology_profiles/role_assignments 테이블이 없습니다. "
             "`uv run alembic upgrade head`를 먼저 실행하세요."
         )
+    # 계획을 세운 뒤에 들어온 신고를 덮지 않는다. 신고와 같은 잠금(대상 이름, id 순)을
+    # 먼저 쥐고 고정을 읽는다 — 읽은 뒤 커밋까지 신고는 기다린다.
+    planned = {p.entity_id for p in plan.profiles}
+    planned |= {a.entity_id for a in plan.assignments}
+    planned |= {eid for eid, _d in plan.unassign}
+    await session.execute(
+        select(Entity.id)
+        .where(Entity.id.in_(list(planned)))
+        .order_by(Entity.id)
+        .with_for_update(key_share=True)
+    )
+    skip = await pinned_entity_ids(session) | set(await _alias_map(session))
+    manual = await manual_assigned_ids(session)
+    plan = replace(
+        plan,
+        profiles=tuple(p for p in plan.profiles if p.entity_id not in skip | manual),
+        assignments=tuple(a for a in plan.assignments if a.entity_id not in skip),
+        unassign=tuple(u for u in plan.unassign if u[0] not in skip | manual),
+    )
     now = func.now()
     for p in plan.profiles:
         values = dict(

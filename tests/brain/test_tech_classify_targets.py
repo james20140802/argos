@@ -54,3 +54,17 @@ def test_refine_rule_ratio_or_absolute_growth():
     assert not needs_refine(row("a", 5, prof(described=4)), CFG)
     assert needs_refine(row("a", 8, prof(described=4)), CFG)  # 2배
     assert needs_refine(row("a", 25, prof(described=20)), CFG)  # +5
+
+
+def test_pinned_name_is_never_a_target():
+    pinned = NameRow(entity_id="p", key="p", name="p", doc_count=50, pinned=True)
+    assert select_targets([pinned], CFG) == []
+    assert select_targets([pinned], CFG, all_names=True) == []
+
+
+def test_detached_name_goes_first_and_skips_min_documents():
+    detached = NameRow(entity_id="d", key="d", name="d", doc_count=1, detached=True)
+    empty = NameRow(entity_id="e", key="e", name="e", doc_count=0, detached=True)
+    rows = [row("big", 50), detached, empty]
+    assert [r.key for r, _d in select_targets(rows, CFG)] == ["d", "big"]
+    assert [r.key for r, _d in select_targets(rows, CFG, limit=1)] == ["d"]

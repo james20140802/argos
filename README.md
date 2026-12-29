@@ -312,6 +312,13 @@ uv run argos resummarize-events --limit 20  # 최대 20건만 처리
 uv run argos resummarize-events --yes       # 확인 없이 전체 처리
 ```
 
+### `argos reports` — 신고 목록과 채점
+
+```bash
+uv run argos reports          # 화면 메뉴로 한 신고를 새 것부터 (사건 신고는 교정 명령까지)
+uv run argos reports --eval   # 신고한 이름만 자동 배정을 다시 계산해 채점 (LLM, DB 미기록)
+```
+
 ### `argos relation-candidates` — 이어진 사건 후보 보고
 
 이름이 겹치고 시간 순서가 분명한 사건 쌍의 수와 유사도 분포, 칸별 제목 예시를 보여 줍니다. 모델을 부르지 않고 DB에 쓰지 않습니다. 유사도 구간(`event_detection.relation_similarity_min`/`max`)의 기본값은 잠정값이라 이 보고를 보고 정합니다.

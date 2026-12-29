@@ -12,12 +12,13 @@ foundation only ships /healthz so deployments can probe liveness.
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -57,7 +58,9 @@ from argos.web.services.similar import (
 from argos.web.services.technology import (
     CARD_CHIP_LIMIT,
     TechRef,
+    fetch_branch_choices,
     fetch_branch_page,
+    fetch_current_choice,
     fetch_event_tech_chips,
     fetch_tech_page,
     resolve_canonical_id,
@@ -118,12 +121,18 @@ async def _mixed_timeline_or_empty(
 
 
 async def _tech_page_context(
-    request: Request, session, parsed_id: uuid.UUID, suffix: str, not_found
+    request: Request,
+    session,
+    parsed_id: uuid.UUID,
+    suffix: str,
+    not_found,
+    similar_param: Optional[str] = None,
 ):
     """전체 페이지와 타임라인 조각이 같은 값을 만들도록 모은 컨텍스트 (ARG-328).
 
     다른 이름·없는 기술은 응답(Response)을 돌려준다(``not_found``는 없음 화면 렌더러). 다른 이름의 리다이렉트는
-    쿼리 문자열을 보존한다. ``?similar=1``은 정확히 "1"일 때만 켠다.
+    쿼리 문자열을 보존한다. ``?similar=1``은 정확히 "1"일 때만 켠다. ``similar_param``은
+    요청 주소가 페이지 주소가 아닌 신고 POST(ARG-346)가 대신 넘기는 값이다.
     """
     canonical_id = await resolve_canonical_id(session, parsed_id)
     if canonical_id is None:
@@ -139,7 +148,9 @@ async def _tech_page_context(
     if tech is None:
         return not_found(request)
     similar = await _similar_techs_or_empty(session, canonical_id)
-    include_similar = bool(similar) and request.query_params.get("similar") == "1"
+    if similar_param is None:
+        similar_param = request.query_params.get("similar")
+    include_similar = bool(similar) and similar_param == "1"
     mixed_events: tuple[MixedEventRef, ...] = ()
     if include_similar:
         mixed = await _mixed_timeline_or_empty(session, tech, similar)
@@ -166,6 +177,78 @@ async def transition_asset(session, tech_id: uuid.UUID, target_status):
     )
 
     return await _real_transition_asset(session, tech_id, target_status)
+
+
+async def report_wrong_branch(
+    session, entity_id: uuid.UUID, branch_id: Optional[uuid.UUID]
+) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-346)."""
+    from argos.services.classification_report import (
+        report_wrong_branch as _real_report_wrong_branch,
+    )
+
+    return await _real_report_wrong_branch(session, entity_id, branch_id)
+
+
+async def report_not_similar(session, entity_id: uuid.UUID, other_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-347)."""
+    from argos.services.classification_report import (
+        report_not_similar as _real_report_not_similar,
+    )
+
+    return await _real_report_not_similar(session, entity_id, other_id)
+
+
+async def report_not_technology(session, entity_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-348)."""
+    from argos.services.classification_report import (
+        report_not_technology as _real_report_not_technology,
+    )
+
+    return await _real_report_not_technology(session, entity_id)
+
+
+async def report_wrongly_merged(
+    session, entity_id: uuid.UUID, alias_id: Optional[uuid.UUID]
+) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-349)."""
+    from argos.services.classification_report import (
+        report_wrongly_merged as _real_report_wrongly_merged,
+    )
+
+    return await _real_report_wrongly_merged(session, entity_id, alias_id)
+
+
+async def report_mixed_event(session, event_id: uuid.UUID) -> uuid.UUID:
+    """Lazy shim — delegates to argos.services.classification_report (ARG-350)."""
+    from argos.services.classification_report import (
+        report_mixed_event as _real_report_mixed_event,
+    )
+
+    return await _real_report_mixed_event(session, event_id)
+
+
+async def undo_report(session, report_id: uuid.UUID):
+    """Lazy shim — delegates to argos.services.classification_report.undo_report."""
+    from argos.services.classification_report import undo_report as _real_undo_report
+
+    return await _real_undo_report(session, report_id)
+
+
+def _report_error(message: str) -> Exception:
+    from argos.services.classification_report import ReportError
+
+    return ReportError(message)
+
+
+def _report_failure(exc: Exception) -> tuple[str, bool]:
+    """(보일 한 줄, 예상한 거절인가). ``ReportError``는 그 문구 그대로, 나머지는 내부
+    사정을 드러내지 않는 한 줄."""
+    from argos.services.classification_report import ReportError
+
+    if isinstance(exc, ReportError):
+        return exc.message, True
+    return "반영하지 못했어요. 잠시 뒤 다시 시도해 주세요.", False
 
 
 async def resolve_event(session, event_id: uuid.UUID) -> uuid.UUID:
@@ -963,6 +1046,256 @@ def build_web_app(
         if isinstance(ctx, Response):
             return ctx
         return request.app.state.templates.TemplateResponse(request, "_tech_timeline.html", ctx)
+
+    # --- 분류 신고 (ARG-346) -------------------------------------------------
+    # 응답은 모두 HTML 조각이다. 실패는 200 + HX-Retarget으로 페이지를 그대로 둔 채
+    # 한 줄만 띄운다 (htmx는 4xx/5xx 본문을 끼우지 않는다). 오류는 확인과 다른 자리에
+    # 넣어 되돌리기 링크를 남긴다. 다시 그리기는 기술 페이지 전용이다 — 다른 화면에서
+    # 되돌리는 신고 종류는 그 이슈(ARG-347~350)가 다시 그리기를 더해야 한다.
+
+    def _flash_only(request: Request, flash: dict) -> HTMLResponse:
+        response = request.app.state.templates.TemplateResponse(
+            request, "_report_flash.html", {"flash": flash}
+        )
+        response.headers["HX-Retarget"] = (
+            "#report-error" if flash.get("error") else "#report-confirm"
+        )
+        response.headers["HX-Reswap"] = "innerHTML"
+        return response
+
+    def _trigger_only(event: str, detail: dict) -> HTMLResponse:
+        """본문 없이 이벤트만 보낸다. 헤더라 JSON은 ASCII로 이스케이프한다."""
+        return HTMLResponse(
+            "", headers={"HX-Trigger": json.dumps({event: detail}), "HX-Reswap": "none"}
+        )
+
+    async def _report_failed(request: Request, session, exc: Exception) -> HTMLResponse:
+        message, expected = _report_failure(exc)
+        if expected:
+            _log.info("report refused on %s: %s", request.url.path, message)
+        else:
+            _log.error("report failed on %s", request.url.path, exc_info=exc)
+        await _rollback_quietly(session, "report")
+        return _flash_only(request, {"message": message, "error": True})
+
+    async def _report_target(session, entity_id: str) -> uuid.UUID:
+        """주소의 id를 대표 id로. 깨진 값·없는 이름은 ``ReportError``."""
+        try:
+            parsed_id = uuid.UUID(entity_id)
+        except ValueError:
+            parsed_id = None
+        canonical_id = (
+            await resolve_canonical_id(session, parsed_id) if parsed_id else None
+        )
+        if canonical_id is None:
+            raise _report_error("이 기술을 찾을 수 없어요.")
+        return canonical_id
+
+    async def _redrawn_tech_page(
+        request: Request, session, entity_id: Optional[uuid.UUID], flash: dict
+    ) -> HTMLResponse:
+        """쓰기가 끝난 뒤의 기술 페이지. 다시 그리지 못해도 저장된 것은 알린다."""
+        current_url = request.headers.get("hx-current-url", "")
+        similar = parse_qs(urlsplit(current_url).query).get("similar", [""])[-1]
+        try:
+            canonical_id = await resolve_canonical_id(session, entity_id)
+            ctx = await _tech_page_context(
+                request, session, canonical_id, "", _render_not_found, similar
+            )
+            if not isinstance(ctx, Response):
+                return request.app.state.templates.TemplateResponse(
+                    request, "_tech_page.html", {**ctx, "flash": flash}
+                )
+        except Exception:
+            _log.exception("failed to redraw tech page for %s", entity_id)
+            await _rollback_quietly(session, "tech page redraw")
+        return _flash_only(request, flash)
+
+    @app.get("/tech/{entity_id}/report/branch", response_class=HTMLResponse)
+    async def report_branch_picker(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            ctx = {
+                "entity_id": canonical_id,
+                "groups": await fetch_branch_choices(session),
+                "current": await fetch_current_choice(session, canonical_id),
+            }
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return request.app.state.templates.TemplateResponse(
+            request, "_report_branch_picker.html", ctx
+        )
+
+    @app.post("/tech/{entity_id}/report/branch", response_class=HTMLResponse)
+    async def report_branch(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            raw = request.query_params.get("branch_id", "")
+            try:
+                branch_id = None if raw == "none" else uuid.UUID(raw)
+            except ValueError:
+                raise _report_error("고를 수 없는 갈래예요.") from None
+            report_id = await report_wrong_branch(session, canonical_id, branch_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return await _redrawn_tech_page(
+            request,
+            session,
+            canonical_id,
+            {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
+    @app.post("/tech/{entity_id}/report/similar/{other_id}", response_class=HTMLResponse)
+    async def report_similar(
+        request: Request,
+        entity_id: str,
+        other_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"이건 비슷하지 않아요" (ARG-347)."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            other = await _report_target(session, other_id)
+            report_id = await report_not_similar(session, canonical_id, other)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return await _redrawn_tech_page(
+            request,
+            session,
+            canonical_id,
+            {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
+    @app.post("/tech/{entity_id}/report/not-tech", response_class=HTMLResponse)
+    async def report_not_tech(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"이건 기술이 아니에요" (ARG-348). 페이지가 없어지므로 화면이 이전으로 돌아간다."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            report_id = await report_not_technology(session, canonical_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return _trigger_only(
+            "report:leave",
+            {"message": "반영했어요", "undo_url": f"/reports/{report_id}/undo"},
+        )
+
+    @app.get("/tech/{entity_id}/report/merged", response_class=HTMLResponse)
+    async def report_merged_picker(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """뗄 이름 선택지 (ARG-349). 읽기만 한다."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            tech = await fetch_tech_page(session, canonical_id)
+            if tech is None:
+                raise _report_error("이 기술은 신고할 수 없어요.")
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return request.app.state.templates.TemplateResponse(
+            request, "_report_alias_picker.html", {"tech": tech}
+        )
+
+    @app.post("/tech/{entity_id}/report/merged", response_class=HTMLResponse)
+    async def report_merged(
+        request: Request,
+        entity_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        """"다른 기술이 하나로 합쳐졌어요" (ARG-349). ``alias_id`` 없으면 기록만."""
+        try:
+            canonical_id = await _report_target(session, entity_id)
+            raw = request.query_params.get("alias_id")
+            try:
+                alias_id = None if raw is None else uuid.UUID(raw)
+            except ValueError:
+                raise _report_error("뗄 수 없는 이름이에요.") from None
+            report_id = await report_wrongly_merged(session, canonical_id, alias_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        message = (
+            "기록했어요"
+            if alias_id is None
+            else "반영했어요. 페이지는 다음 밤 처리 뒤에 생깁니다"
+        )
+        return await _redrawn_tech_page(
+            request,
+            session,
+            canonical_id,
+            {"message": message, "undo_url": f"/reports/{report_id}/undo"},
+        )
+
+    @app.post("/event/{event_id}/report/mixed", response_class=HTMLResponse)
+    async def report_mixed(
+        request: Request,
+        event_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        try:
+            try:
+                parsed_id = uuid.UUID(event_id)
+            except ValueError:
+                raise _report_error("이 사건을 찾을 수 없어요.") from None
+            report_id = await report_mixed_event(session, parsed_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        return _flash_only(
+            request,
+            {
+                "message": "기록했어요",
+                "undo_url": f"/reports/{report_id}/undo",
+                "undo_target": "#report-confirm",
+            },
+        )
+
+    @app.post("/reports/{report_id}/undo", response_class=HTMLResponse)
+    async def report_undo(
+        request: Request,
+        report_id: str,
+        session=Depends(_get_session),
+    ) -> HTMLResponse:
+        try:
+            try:
+                parsed_id = uuid.UUID(report_id)
+            except ValueError:
+                raise _report_error("신고를 찾을 수 없어요.") from None
+            report = await undo_report(session, parsed_id)
+        except Exception as exc:
+            return await _report_failed(request, session, exc)
+        # 사건 신고는 다시 그릴 것이 없다 — 확인 자리의 한 줄만 바꾼다.
+        if getattr(report, "kind", None) == "MixedEvent":
+            return _flash_only(request, {"message": "되돌렸어요"})
+        # "기술 아님"은 다른 화면에서 되돌린다 — 그 화면이 스스로 새로 읽는다.
+        # (ReportKind는 str enum. 웹 import 그래프를 늘리지 않으려고 값으로 비교한다.)
+        if getattr(report, "kind", None) == "NotTechnology":
+            return _trigger_only("report:undone", {"message": "되돌렸어요"})
+        # 쌍 신고는 반대쪽 페이지에서도 되돌릴 수 있다 — 보고 있는 쪽을 다시 그린다.
+        entity_id, other_id = report.entity_id, report.other_entity_id
+        current_path = urlsplit(request.headers.get("hx-current-url", "")).path
+        if other_id is not None and current_path.startswith("/tech/"):
+            try:
+                # 양쪽 다 지금의 대표로 접어 비교한다(저장한 id가 그 사이 별칭이 됐을 수 있다).
+                page_id = uuid.UUID(current_path.removeprefix("/tech/"))
+                shown = await resolve_canonical_id(session, page_id)
+                if shown == await resolve_canonical_id(session, other_id):
+                    entity_id = other_id
+            except Exception:
+                _log.exception("failed to match %s to report %s", current_path, parsed_id)
+                await _rollback_quietly(session, "report page match")
+        return await _redrawn_tech_page(request, session, entity_id, {"message": "되돌렸어요"})
 
     @app.get("/branch/{branch_id}", response_class=HTMLResponse)
     async def branch_detail(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+
 from argos.brain import entity_aliases as ea
 
 
@@ -482,3 +484,163 @@ def test_plan_keeps_merging_spacing_variants_alongside_the_new_holds():
     added = {(link.alias_key, link.canonical_key) for link in plan.added}
     assert ("huggingface", "hugging face") in added
     assert not any(alias in {"openai anthropic", "codex claude code", "omni"} for alias, _ in added)
+
+
+# --- ARG-349: 사람이 끊은 쌍 ---------------------------------------------------
+
+
+def _blocked_plan(keys, blocked, existing=(), docs=None):
+    from dataclasses import replace
+
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts=docs or {},
+        texts=(),
+        existing=tuple(ea.ExistingAlias(ids[a], ids[c], ea.AliasRule.SPACING) for a, c in existing),
+    )
+    if blocked:
+        inputs = replace(
+            inputs, blocked=frozenset(frozenset((ids[a], ids[b])) for a, b in blocked)
+        )
+    return ea.compute_alias_plan(inputs), ids
+
+
+def _resulting(plan, existing):
+    pairs = set(existing)
+    pairs -= {(link.alias_key, link.canonical_key) for link in plan.removed}
+    pairs |= {(link.alias_key, link.canonical_key) for link in plan.added}
+    return pairs
+
+
+def test_alias_plan_never_groups_blocked_pair_even_through_third_name():
+    # 셋 다 공백 변형. 간선은 모두 첫 키("a bc")를 지나 뭉친다.
+    keys = ["a bc", "ab c", "abc"]
+    plan, _ = _blocked_plan(keys, [("abc", "ab c")], docs={"abc": 9})
+    members = {link.alias_key for link in plan.added} | {link.canonical_key for link in plan.added}
+    assert not {"abc", "ab c"} <= members
+
+
+def test_alias_plan_keeps_third_name_with_current_canonical():
+    # "a bc"를 거치는 간선뿐이라 순서가 없으면 뗀 이름("ab c")이 먼저 붙는다.
+    keys = ["a bc", "ab c", "abc"]
+    existing = [("a bc", "abc")]
+    plan, _ = _blocked_plan(
+        keys, [("ab c", "abc")], existing=existing, docs={"abc": 9, "a bc": 1, "ab c": 5}
+    )
+    assert _resulting(plan, existing) == {("a bc", "abc")}
+
+
+def test_alias_plan_unchanged_without_blocks():
+    inputs, _ = _inputs()
+    from dataclasses import replace
+
+    assert ea.compute_alias_plan(replace(inputs, blocked=frozenset())) == ea.compute_alias_plan(inputs)
+    keys = ["a bc", "ab c", "abc"]
+    plan, _ = _blocked_plan(keys, [], docs={"abc": 9})
+    assert _resulting(plan, []) == {("a bc", "abc"), ("ab c", "abc")}
+
+
+@pytest.mark.parametrize(
+    "detached,third,canonical",
+    [
+        ("a bc", "ab c", "abc"),
+        ("open ai sdk", "openai sdk", "openaisdk"),
+    ],
+)
+def test_alias_plan_keeps_third_name_when_detached_name_is_the_spacing_anchor(
+    detached, third, canonical
+):
+    # 떼어낸 이름이 사전순 첫 키 — 별 모양 간선의 중심이다.
+    keys = [detached, third, canonical]
+    assert min(keys) == detached
+    existing = [(third, canonical)]
+    docs = {canonical: 9, third: 1, detached: 5}
+    plan, _ = _blocked_plan(keys, [(detached, canonical)], existing=existing, docs=docs)
+    assert _resulting(plan, existing) == {(third, canonical)}
+    # 반영한 결과에 다시 돌려도 바뀌지 않는다.
+    again, _ = _blocked_plan(keys, [(detached, canonical)], existing=existing, docs=docs)
+    assert not again.changed
+
+
+def test_spacing_edges_add_all_pairs_only_for_blocked_buckets():
+    keys = ["a bc", "ab c", "abc", "x yz", "xy z", "xyz"]
+    plain = ea.spacing_edges(keys)
+    edges = ea.spacing_edges(keys, frozenset({"abc"}))
+    assert [(e.a, e.b) for e in edges if e.b.startswith("x")] == [
+        (e.a, e.b) for e in plain if e.b.startswith("x")
+    ]
+    assert {(e.a, e.b) for e in edges} - {(e.a, e.b) for e in plain} == {("abc", "ab c")}
+
+
+# --- ARG-317: 사람이 배정을 고친 이름이 대표로 남는다 -------------------------
+
+
+@pytest.mark.parametrize(
+    "held,canonical",
+    [
+        ((), "abc"),  # 문서가 가장 많은 이름
+        (("ab c",), "ab c"),
+        (("ab c", "a bc"), "abc"),  # 둘 이상이면 원래 규칙
+    ],
+)
+def test_alias_canonical_prefers_the_only_manually_assigned_member(held, canonical):
+    from dataclasses import replace
+
+    keys = ["a bc", "ab c", "abc"]
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts={"abc": 9},
+        texts=(),
+        existing=(),
+    )
+    inputs = replace(inputs, manual_assigned=frozenset(ids[k] for k in held))
+    plan = ea.compute_alias_plan(inputs)
+    assert {link.canonical_key for link in plan.added} == {canonical}
+    assert {link.alias_key for link in plan.added} == set(keys) - {canonical}
+
+
+def test_alias_canonical_ignores_a_manual_row_on_a_name_that_is_now_an_alias():
+    from dataclasses import replace
+
+    keys = ["hug face", "hugface"]
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    inputs = ea.AliasInputs(
+        entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+        doc_counts={"hugface": 50},
+        texts=(),
+        existing=(ea.ExistingAlias(ids["hug face"], ids["hugface"], ea.AliasRule.SPACING),),
+    )
+    plan = ea.compute_alias_plan(replace(inputs, manual_assigned=frozenset({ids["hug face"]})))
+    assert not plan.changed
+
+
+def _pinned_plan(existing, doc_counts, keys=("hug face", "hugface")):
+    """``hug face``가 "기술 아님"으로 고정된 상태의 계획 (ARG-348)."""
+    ids = {k: uuid.uuid5(uuid.NAMESPACE_DNS, k) for k in keys}
+    return ea.compute_alias_plan(
+        ea.AliasInputs(
+            entities=tuple(ea.EntityRow(ids[k], k, k) for k in keys),
+            doc_counts=doc_counts,
+            texts=(),
+            existing=tuple(
+                ea.ExistingAlias(ids[a], ids[c], ea.AliasRule.SPACING) for a, c in existing
+            ),
+            pinned=frozenset({ids["hug face"]}),
+        )
+    )
+
+
+def test_pinned_canonical_stays_when_only_its_own_alias_grows():
+    plan = _pinned_plan([("hugface", "hug face")], {"hugface": 50, "hug face": 1})
+    assert not plan.changed
+
+
+def test_pinned_name_does_not_take_over_a_name_that_was_not_its_alias():
+    # 따로 있던 이름은 진짜 기술일 수 있다 — 고정한 이름이 대표가 되어 가리면 안 된다.
+    plan = _pinned_plan([], {"hugface": 50, "hug face": 1})
+    assert {link.canonical_key for link in plan.added} == {"hugface"}
+    keys = ("hug face", "hugface", "hugf ace")
+    plan = _pinned_plan([("hugface", "hug face")], {"hugf ace": 50}, keys)
+    assert {link.canonical_key for link in plan.added} == {"hugf ace"}

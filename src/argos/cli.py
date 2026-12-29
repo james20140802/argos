@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover — py<3.11 fallback
 
 from pydantic import ValidationError
 
-from argos import backup, config_store, taxonomy_cli
+from argos import backup, config_store, reports_cli, taxonomy_cli
 from argos.config import UserConfig, settings
 from argos.crawler.pipeline import run_full_pipeline
 from argos.database import AsyncSessionLocal
@@ -3237,6 +3237,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _build_relation_candidates_parser(sub, common)
     _build_backup_parser(sub)
     taxonomy_cli.register(sub, common)
+    reports_cli.register(sub, common)
     _build_restore_parser(sub)
     _build_config_parser(sub)
     _build_doctor_parser(sub)
@@ -3263,6 +3264,7 @@ def _build_parser() -> argparse.ArgumentParser:
 # | taxonomy assign | 대상 (--dry-run 포함) | taxonomy_cli._assign -> _make_plan: 계획을 LLM으로 만든 뒤에야 --dry-run 분기 |
 # | taxonomy draft | 대상, --seed 비대상 | taxonomy_cli._draft: --seed는 tx.SPIKE_SEED, 아니면 taxonomy_draft.build_draft(LLM) |
 # | taxonomy eval | --tree spike이면서 --assignments가 없을 때만 | taxonomy_cli.eval 인자 설명 "spike ... LLM 사용"; confirmed는 DB 읽기, --assignments는 파일 채점(_eval이 모델 없이 predicted를 읽음) |
+# | reports | --eval만 대상 | reports_cli._eval -> taxonomy_cli._make_plan (LLM); 목록은 DB 읽기뿐 |
 # | analyze-event | 대상 | cli._analyze_event -> event_deep_analysis.analyze_event: 사건 기사 전부를 글 생성 모델로 분석(저장 안 함) |
 # | resummarize-events | 대상, --dry-run 비대상 | cli._resummarize_events: get_event_summary_llm_client()는 dry-run 반환 뒤에 생성 |
 # | backfill-events | --rename-stale 이면서 --dry-run 아닐 때만 | cli._backfill_events: rename 분기만 get_event_summary_llm_client; 배정 분기(execute_backfill/plan_backfill)는 임베딩·SQL뿐 |
@@ -3301,6 +3303,8 @@ def _model_turn_job(args: argparse.Namespace) -> str | None:
         if getattr(args, "rename_stale", False) and not dry_run:
             return command
         return None
+    if command == "reports":
+        return "reports eval" if args.eval else None
     if command == "taxonomy":
         action = getattr(args, "taxonomy_action", None)
         name = f"taxonomy {action}"
@@ -3495,6 +3499,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
         return taxonomy_cli.run(args)
+    if args.command == "reports":
+        rc = _apply_config_override(args)
+        if rc is not None:
+            return rc
+        return reports_cli.run(args)
     if args.command == "backup":
         return _cmd_backup(args)
     if args.command == "restore":

@@ -68,8 +68,14 @@ def version_signature(key: str) -> tuple[str, ...]:
     return tuple(_NUMBER.findall(key))
 
 
-def spacing_edges(keys: Iterable[str]) -> list[AliasEdge]:
-    """공백만 다른 이름끼리의 간선. 서명이 같은 이름끼리만 잇는다."""
+def spacing_edges(
+    keys: Iterable[str], blocked_keys: frozenset[str] = frozenset()
+) -> list[AliasEdge]:
+    """공백만 다른 이름끼리의 간선. 서명이 같은 이름끼리만 잇는다.
+
+    보통은 첫 키를 중심으로 잇는다. 끊은 쌍에 든 키(``blocked_keys``)가 섞인 묶음만
+    모든 쌍을 잇는다 — 중심이 떼어낸 이름이어도 나머지끼리 남을 수 있게.
+    """
     buckets: dict[str, list[str]] = {}
     for key in sorted(set(keys)):
         buckets.setdefault(spacing_key(key), []).append(key)
@@ -81,23 +87,42 @@ def spacing_edges(keys: Iterable[str]) -> list[AliasEdge]:
         for member in members:
             by_signature.setdefault(version_signature(member), []).append(member)
         for same in by_signature.values():
-            anchor = same[0]
-            for other in same[1:]:
-                edges.append(
-                    AliasEdge(other, anchor, AliasRule.SPACING, {"spacing_key": spacing_key(anchor)})
-                )
+            anchors = same if blocked_keys.intersection(same) else same[:1]
+            for i, anchor in enumerate(anchors):
+                for other in same[i + 1 :]:
+                    edges.append(
+                        AliasEdge(
+                            other, anchor, AliasRule.SPACING, {"spacing_key": spacing_key(anchor)}
+                        )
+                    )
     return edges
 
 
 def build_alias_groups(
     edges: Sequence[AliasEdge],
     doc_counts: Mapping[str, int],
+    blocked: frozenset[frozenset[str]] = frozenset(),
+    current: Mapping[str, str] | None = None,
+    manual: frozenset[str] = frozenset(),
+    pinned: frozenset[str] = frozenset(),
 ) -> list[AliasGroup]:
     """간선을 union-find로 묶고 묶음마다 대표 이름 하나를 정한다. 결정적이다.
 
     서명이 다른 간선은 받지 않는다 — 어떤 규칙에서 와도 버전이 다르면 합치지 않는다.
-    대표는 문서 수가 가장 많은 이름이고, 동률이면 짧은 키, 그다음 사전순이다.
+    대표는 사람이 배정을 고친 이름(``manual``)이 묶음에 하나뿐이면 그 이름이다 —
+    고친 분류가 대표가 바뀌며 사라지지 않게. 지금 별칭인 이름의 ``Manual`` 배정은 세지
+    않는다(가려진 이름이 대표가 되면 그 기술의 페이지가 사라진다). 없거나 둘 이상이면 문서 수가 가장 많은
+    이름이고, 동률이면 짧은 키, 그다음 사전순이다.
+
+    "기술 아님"으로 고정한 이름(``pinned``)은 묶음의 나머지가 모두 지금 그 이름의
+    별칭일 때만 대표로 남는다 — 없앤 페이지가 다른 표기로 되살아나지 않게. 따로 있던
+    이름이 하나라도 들어오면 원래 규칙이다(진짜 기술을 가리지 않게).
+
+    ``blocked``(사람이 끊은 쌍)는 한 묶음에 들어가지 않는다 — 제3의 이름을 거쳐서도.
+    그런 묶음을 만들 간선은 건너뛴다. 이때 ``current``(별칭 -> 지금 대표)로 지금 같은
+    대표를 가진 이름끼리 먼저 잇는다: 제3의 이름이 원래 기술을 떠나지 않게.
     """
+    now = current or {}
     parent: dict[str, str] = {}
 
     def find(x: str) -> str:
@@ -107,14 +132,30 @@ def build_alias_groups(
             x = parent[x]
         return x
 
+    ordered = [
+        edge
+        for edge in sorted(edges, key=lambda e: (e.a, e.b, e.rule.value))
+        if version_signature(edge.a) == version_signature(edge.b)
+    ]
+    if blocked:
+        # 안정 정렬 — 같은 순위 안에서는 위의 결정적 순서가 남는다.
+        ordered.sort(key=lambda e: now.get(e.a, e.a) != now.get(e.b, e.b))
+
+    joined: dict[str, set[str]] = {}
     accepted: list[AliasEdge] = []
-    for edge in sorted(edges, key=lambda e: (e.a, e.b, e.rule.value)):
-        if version_signature(edge.a) != version_signature(edge.b):
-            continue
-        accepted.append(edge)
+    for edge in ordered:
         root_a, root_b = find(edge.a), find(edge.b)
         if root_a != root_b:
-            parent[max(root_a, root_b)] = min(root_a, root_b)
+            side_a = joined.get(root_a, {root_a})
+            side_b = joined.get(root_b, {root_b})
+            if any(pair & side_a and pair & side_b for pair in blocked):
+                continue
+            keep = min(root_a, root_b)
+            parent[max(root_a, root_b)] = keep
+            joined[keep] = side_a | side_b
+        accepted.append(edge)
+    # 근거(``touching``)의 순서는 처리 순서와 무관하게 늘 같다.
+    accepted.sort(key=lambda e: (e.a, e.b, e.rule.value))
 
     members: dict[str, set[str]] = {}
     for key in list(parent):
@@ -124,7 +165,13 @@ def build_alias_groups(
     for names in members.values():
         if len(names) < 2:
             continue
-        canonical = min(names, key=lambda n: (-doc_counts.get(n, 0), len(n), n))
+        held = names & manual or {
+            p for p in names & pinned if all(now.get(n) == p for n in names - {p})
+        }
+        canonical = min(
+            held if len(held) == 1 else names,
+            key=lambda n: (-doc_counts.get(n, 0), len(n), n),
+        )
         aliases = tuple(sorted(names - {canonical}))
         rules: dict[str, AliasRule] = {}
         evidence: dict[str, dict[str, object]] = {}
@@ -410,6 +457,13 @@ class AliasInputs:
     # 문서 본문(title + raw_content). 소문자 비율 계산에만 쓴다.
     texts: Sequence[str]
     existing: Sequence[ExistingAlias]
+    # 사람이 "같은 기술이 아니다"로 끊은 쌍(``NotAlias``, ARG-349).
+    blocked: frozenset[frozenset[uuid.UUID]] = frozenset()
+    # 배정이 ``Manual``("해당 없음" 포함)인 이름 — 지금 별칭이 아니면 묶음의 대표로
+    # 우선한다(ARG-317).
+    manual_assigned: frozenset[uuid.UUID] = frozenset()
+    # 사람이 "기술 아님"으로 고정한 이름(ARG-348).
+    pinned: frozenset[uuid.UUID] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -429,6 +483,9 @@ class AliasPlan:
     unchanged: int
     held: tuple[HeldPair, ...]
     groups: int
+    # 계획이 이미 반영한 사람의 결정(``manual_assigned``·``pinned``). 쓸 때 이보다 새
+    # 신고가 있으면 그 묶음은 건너뛴다.
+    decided: frozenset[uuid.UUID] = frozenset()
 
     @property
     def changed(self) -> bool:
@@ -470,9 +527,29 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         vendors=vendors,
     )
     decision = decide_vendor_prefix(vendor_candidates(keys, vendors), stats, cfg)
+    # 지워진 이름이 든 쌍은 뜻이 없다.
+    blocked = frozenset(
+        frozenset(entity_by_id[i].key for i in pair)
+        for pair in inputs.blocked
+        if pair <= entity_by_id.keys()
+    )
+    current = {
+        entity_by_id[row.alias_id].key: entity_by_id[row.canonical_id].key
+        for row in inputs.existing
+        if row.alias_id in entity_by_id and row.canonical_id in entity_by_id
+    }
     groups = build_alias_groups(
-        [*spacing_edges(keys), *decision.edges],
+        [*spacing_edges(keys, frozenset().union(*blocked)), *decision.edges],
         inputs.doc_counts,
+        blocked,
+        current,
+        # 지금 별칭인 이름에 남은 ``Manual`` 배정(옛 대표 바뀜, 떼기 되돌리기)은 뺀다.
+        frozenset(
+            entity_by_id[i].key
+            for i in inputs.manual_assigned - {row.alias_id for row in inputs.existing}
+            if i in entity_by_id
+        ),
+        frozenset(entity_by_id[i].key for i in inputs.pinned if i in entity_by_id),
     )
 
     desired: dict[uuid.UUID, AliasLink] = {}
@@ -527,6 +604,7 @@ def compute_alias_plan(inputs: AliasInputs, cfg: AliasConfig = _DEFAULT) -> Alia
         unchanged=unchanged,
         held=decision.held,
         groups=len(groups),
+        decided=inputs.manual_assigned | inputs.pinned,
     )
 
 
