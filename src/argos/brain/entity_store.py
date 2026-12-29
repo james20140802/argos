@@ -175,7 +175,7 @@ async def names_for_documents(
     names = await raw_names_for_documents(session, tech_item_ids)
     if not names:
         return names
-    common = await _common_names(session)
+    common = await common_name_keys(session)
     if not common:
         return names
     return {doc: doc_names - common for doc, doc_names in names.items()}
@@ -192,10 +192,11 @@ async def filter_common_names(
     """
     if not names:
         return names
-    return names - await _common_names(session)
+    return names - await common_name_keys(session)
 
 
-async def _common_names(session: AsyncSession) -> frozenset[str]:
+async def common_name_keys(session: AsyncSession) -> frozenset[str]:
+    """코퍼스 전반에 흔한 이름의 정규형 키 (설정의 비율·최소 문서 수 기준)."""
     frequency, named_documents = await name_document_frequency(session)
     config = settings.user.event_detection
     return common_names(

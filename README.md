@@ -312,6 +312,27 @@ uv run argos resummarize-events --limit 20  # 최대 20건만 처리
 uv run argos resummarize-events --yes       # 확인 없이 전체 처리
 ```
 
+### `argos relation-candidates` — 이어진 사건 후보 보고
+
+이름이 겹치고 시간 순서가 분명한 사건 쌍의 수와 유사도 분포, 칸별 제목 예시를 보여 줍니다. 모델을 부르지 않고 DB에 쓰지 않습니다. 유사도 구간(`event_detection.relation_similarity_min`/`max`)의 기본값은 잠정값이라 이 보고를 보고 정합니다.
+
+```bash
+uv run argos relation-candidates               # 칸별 예시 3개
+uv run argos relation-candidates --examples 10
+```
+
+#### 이어진 사건 판정 (기본 꺼짐)
+
+켜면 `argos correct-events`가 교정을 반영한 뒤, 유사도 구간 안의 후보 쌍을 작은 모델(`ollama.model_triage`)에 물어 판정과 근거를 `event_relations` 표에 저장합니다. 한 번 실행에 `relation_judge_max_pairs`(기본 300)쌍까지만 묻습니다. 모델·프롬프트 버전·두 사건의 소속 문서가 그대로인 쌍은 저장된 판정을 쓰고 다시 묻지 않으며, 상한에도 세지 않습니다. 판정이 실패해도 교정 결과는 그대로입니다. 표가 없으면 `alembic upgrade head`를 먼저 실행하세요.
+
+```toml
+# ~/.config/argos/config.toml
+[event_detection]
+relation_judge_enabled = true
+```
+
+켜기 전에 `argos relation-candidates`로 유사도 구간을 먼저 정하세요. 합쳐지거나 갈라진 사건의 관계 줄은 판정이 꺼져 있어도 `correct-events`가 교정 뒤에 지웁니다. 지운 쌍은 그 사건이 다시 요약된 뒤에 다시 묻습니다. 판정 출력에 `이름 대기`가 있으면 `argos resummarize-events`를 실행하세요.
+
 ## Testing
 
 ```bash
