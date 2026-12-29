@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from rich.logging import RichHandler
 
 from argos import cli
 from argos.brain import event_backfill, llm_client, resummarize_memory
@@ -28,6 +30,21 @@ def _events() -> list[StaleEvent]:
 def _state_home(monkeypatch, tmp_path):
     """실패 기억 파일이 실제 ``~/.local/state``에 닿지 않게 한다 (ARG-354)."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_rich_handler():
+    """앞선 ``argos run`` 테스트가 루트 로거에 남긴 RichHandler는 경고를 stdout에 쓴다.
+
+    실제 이 명령의 로그는 stderr로 간다 — stdout을 비교하는 동안만 떼어 둔다.
+    """
+    root = logging.getLogger()
+    leaked = [h for h in root.handlers if isinstance(h, RichHandler)]
+    for handler in leaked:
+        root.removeHandler(handler)
+    yield
+    for handler in leaked:
+        root.addHandler(handler)
 
 
 @pytest.fixture
